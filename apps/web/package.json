@@ -22,7 +22,7 @@
     "@tanstack/react-query": "^5.108.1",
     "@tanstack/react-virtual": "^3.14.26",
     "clsx": "^2.1.1",
-    "dompurify": "^3.4.18",
+    "dompurify": "^3.5.1",
     "lean-qr": "^2.7.4",
     "lucide-react": "^1.76.0",
     "marked": "^18.2.1",
