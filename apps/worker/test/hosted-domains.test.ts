@@ -698,13 +698,15 @@ describe('托管域名的过户与删除', () => {
   });
 
   it('删除时 Cloudflare 失败保留 deleting 状态并拒收；定时任务隔 30 分钟再试，卡住超过 1 天按 error 记日志，恢复后完成', async () => {
-    const cf = fakeCloudflare();
     const f = await fixture();
+    // 账户里另有 zone：zone 删掉后再次核对时，可见性自检能列出账户 zone
+    const cf = fakeCloudflare({ existing: [f.domain('elsewhere')] });
     const owner = await f.actor('owner');
     const domain = f.domain();
     const hosted = await activeDomain(cf, owner, domain);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
     const original = cf.fetchMock.getMockImplementation()!;
     cf.fetchMock.mockImplementation(async (input, init) => {
       if ((init?.method ?? 'GET') === 'DELETE') return new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message: 'boom' }] }), { status: 500 });
@@ -729,12 +731,20 @@ describe('托管域名的过户与删除', () => {
     expect(cf.calls.length).toBeGreaterThan(before);
     expect(error).toHaveBeenCalledWith(expect.stringContaining(`${domain} 删除 Cloudflare 配置失败（已删除中 48 小时`), expect.stringContaining('boom'));
 
+    // Cloudflare 这一步成功、但还有晚到的邮件时，记录保留且清掉失败记录，下一轮照常继续（不再按失败退避）
     cf.fetchMock.mockImplementation(original);
     await db.update(hostedDomains).set({ checkedAt: new Date(Date.now() - 31 * 60_000) }).where(eq(hostedDomains.id, hosted.id));
+    // 邮件清理之后、删除记录之前恰好有一封信落库
+    await syncDueHostedDomains(beforeStatement(runtime, /INSERT INTO hosted_domain_tombstones/, async () => {
+      await db.insert(messages).values({ direction: 'inbound', address: `late2@${domain}`, domain, status: 'received', subject: 'late' });
+    }));
+    expect(await db.select().from(hostedDomains).where(eq(hostedDomains.id, hosted.id)).get()).toMatchObject({ status: 'deleting', lastError: '' });
     await syncDueHostedDomains(runtime);
     expect(await db.select().from(hostedDomains).where(eq(hostedDomains.id, hosted.id)).get()).toBeUndefined();
-    warn.mockRestore();
-    error.mockRestore();
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it('zone 已被 Cloudflare 删除（400/1001）时删除照常完成，不再调用删除 zone', async () => {

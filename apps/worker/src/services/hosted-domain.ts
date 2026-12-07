@@ -607,7 +607,7 @@ async function teardown(env: Env, creds: CloudflareCredentials, row: HostedRow):
     // 进入删除中时写过 updatedAt，之后的失败重试只改 lastError 与 checkedAt，所以它就是开始删除的时间
     const elapsed = Date.now() - row.updatedAt.getTime();
     const log = elapsed >= TEARDOWN_STUCK_MS ? console.error : console.warn;
-    log(`托管域名 #${row.id} ${row.domain} 删除 Cloudflare 配置失败（已删除中 ${Math.floor(elapsed / HOUR)} 小时，${TEARDOWN_RETRY_MS / MINUTE} 分钟后重试）:`, errorText(error));
+    log(`托管域名 #${row.id} ${row.domain} 删除 Cloudflare 配置失败（已删除中 ${Math.floor(elapsed / HOUR)} 小时，定时任务 ${TEARDOWN_RETRY_MS / MINUTE} 分钟后重试）:`, errorText(error));
     await createDb(env).update(hostedDomains).set({ lastError: `删除 Cloudflare 配置失败：${errorText(error)}`, checkedAt: new Date() })
       .where(eq(hostedDomains.id, row.id));
     return;
@@ -616,9 +616,11 @@ async function teardown(env: Env, creds: CloudflareCredentials, row: HostedRow):
   // 墓碑与删除同一守卫、同一 batch：记录真正删掉时才留下前所有者与 NS
   const guard = `id = ? AND status = 'deleting'
     AND NOT EXISTS (SELECT 1 FROM messages WHERE domain = ?) AND NOT EXISTS (SELECT 1 FROM mailboxes WHERE domain = ?)`;
+  // Cloudflare 这一步已成功：清掉之前的失败记录，记录没删掉（有晚到的邮件）时不按失败退避，下一轮照常继续
   await env.db.batch([
     tombstoneStatement(env, 'delete', guard, [row.id, row.domain, row.domain]),
     env.db.prepare(`DELETE FROM hosted_domains WHERE ${guard}`).bind(row.id, row.domain, row.domain),
+    env.db.prepare("UPDATE hosted_domains SET last_error = '' WHERE id = ? AND status = 'deleting' AND last_error <> ''").bind(row.id),
   ]);
 }
 
@@ -667,7 +669,7 @@ async function claimOne(env: Env, id: number): Promise<SyncClaim | null> {
 }
 
 /**
- * 到期条件：开通中与删除中每轮处理；等待 NS 按创建时长退避（1 小时内每 4 分钟、1 天内每 15 分钟、之后每小时，
+ * 到期条件：开通中与删除中每轮处理，删除中的 Cloudflare 配置删除失败后改为每 30 分钟；等待 NS 按创建时长退避（1 小时内每 4 分钟、1 天内每 15 分钟、之后每小时，
  * 只读 zone 状态）；异常与 zone 仍在的已迁走（用户可能改回 NS）每 30 分钟；已生效与 zone 已删除的已迁走每天一次。
  * 每个分支都以 status 等值开头，走 idx_hosted_domains_status
  */
