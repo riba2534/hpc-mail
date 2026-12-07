@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { deleteZone, type CloudflareCredentials } from '../src/services/cloudflare.js';
+import { createZone, deleteZone, getZone, type CloudflareCredentials } from '../src/services/cloudflare.js';
 
 const creds: CloudflareCredentials = { token: 'test-token', accountId: 'acct-test', workerName: 'hpc-cloud-mail' };
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 /** 假 Cloudflare：GET /zones/:id 返回给定 zone，记录每次调用 */
@@ -57,5 +58,51 @@ describe('删除 zone 前核对身份', () => {
     const calls = stubZone(null);
     await deleteZone(creds, 'gone', 'gone.example');
     expect(calls).toEqual(['GET /zones/gone', 'GET /zones', 'GET /zones']);
+  });
+});
+
+/** 假 Cloudflare：GET /zones/:id 一律返回 400/1001（已被删除的 zone，2026-12 线上实测）；listed 为按名称仍能列出的 zone */
+function stubDeletedZone(listed: { id: string; name: string } | null = null) {
+  const calls: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    calls.push(`${method} ${url.pathname.replace('/client/v4', '')}`);
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    if (method === 'GET' && url.pathname.endsWith('/zones')) {
+      const result = url.searchParams.has('name') && listed ? [{ ...listed, status: 'active' }] : [];
+      return json({ success: true, errors: [], result, result_info: { total_count: url.searchParams.has('name') ? result.length : 3 } });
+    }
+    return json({ success: false, errors: [{ code: 1001, message: 'Invalid zone identifier' }], result: null }, 400);
+  }));
+  return calls;
+}
+
+describe('已被删除的 zone（400/1001）', () => {
+  it('按名称查不到且账户可见时视为不存在：getZone 返回 null，deleteZone 视为删除成功', async () => {
+    const calls = stubDeletedZone();
+    expect(await getZone(creds, 'gone', 'gone.example')).toBeNull();
+    await deleteZone(creds, 'gone', 'gone.example');
+    expect(calls).toEqual(['GET /zones/gone', 'GET /zones', 'GET /zones', 'GET /zones/gone', 'GET /zones', 'GET /zones']);
+  });
+
+  it('按名称仍能列出同一个 zone 时不当作不存在', async () => {
+    const calls = stubDeletedZone({ id: 'z5', name: 'still.example' });
+    await expect(getZone(creds, 'z5', 'still.example')).rejects.toThrow(/1001/);
+    await expect(deleteZone(creds, 'z5', 'still.example')).rejects.toThrow(/1001/);
+    expect(calls).not.toContain('DELETE /zones/z5');
+  });
+});
+
+describe('Cloudflare 请求超时', () => {
+  it('建 zone 等待 30 秒，其他请求 10 秒', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      success: true, errors: [], result: { id: 'z6', name: 'new.example', status: 'pending', created_on: new Date().toISOString() },
+    }))));
+    await createZone(creds, 'new.example');
+    expect(timeout).toHaveBeenLastCalledWith(30_000);
+    await getZone(creds, 'z6', 'new.example');
+    expect(timeout).toHaveBeenLastCalledWith(10_000);
   });
 });

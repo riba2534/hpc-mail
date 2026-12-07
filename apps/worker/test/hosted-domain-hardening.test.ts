@@ -46,7 +46,11 @@ function fakeCloudflare() {
   const zones = new Map<string, FakeZone>();
   const calls: string[] = [];
   const notices: { channel: 'feishu' | 'pushdeer'; body: string }[] = [];
-  const state = { blind: false, forbidden: new Set<string>(), createMode: 'ok' as 'ok' | 'non-json' | 'timeout' };
+  const state = {
+    blind: false, forbidden: new Set<string>(), createMode: 'ok' as 'ok' | 'non-json' | 'timeout',
+    /** 读不到的 zone 的响应：9109 为不存在或无权限（403），1001 为已被删除（400，2026-12 线上实测） */
+    missingCode: 9109 as 9109 | 1001,
+  };
   let seq = 0;
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   const ok = (result: unknown, extra: Record<string, unknown> = {}) => json({ success: true, errors: [], result, ...extra });
@@ -100,7 +104,7 @@ function fakeCloudflare() {
     if (state.blind) return fail(403, 9109, 'Invalid zone identifier');
     if (match && state.forbidden.has(match[1]!)) return fail(403, 10000, 'Authentication error');
     const zone = match ? zones.get(match[1]!) : undefined;
-    if (!zone) return fail(403, 9109, 'Invalid zone identifier');
+    if (!zone) return state.missingCode === 1001 ? fail(400, 1001, 'Invalid zone identifier') : fail(403, 9109, 'Invalid zone identifier');
     const rest = match![2] ?? '';
     if (rest === '' && method === 'GET') return ok(view(zone));
     if (rest === '' && method === 'DELETE') { zones.delete(zone.id); return ok({ id: zone.id }); }
@@ -541,6 +545,22 @@ describe('重新接入（R15）', () => {
     await syncHostedDomain(runtime, row.id);
     expect((await rowOf(row.id)).status).toBe('active');
     expect((await receive(`keep@${domain}`, `${f.prefix}-r1`)).stored?.notifyOwnerIds).toEqual([owner.id]);
+  });
+
+  it('已迁走的 zone 被 Cloudflare 删除（400/1001）：重新接入照常新建 zone 回到 pending', async () => {
+    const cf = fakeCloudflare();
+    cf.state.missingCode = 1001;
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const domain = f.domain();
+    cf.ready(f.domain('elsewhere'));
+    // 线上的样子：NS 迁走后 zone_status 为 moved、没有失踪记录，随后 Cloudflare 删除了这个 zone
+    const row = await seed(cf, owner.id, domain, { status: 'moved', zoneStatus: 'moved', lastError: '域名的名称服务器已不再指向本站' }, { absent: true });
+    const view = await data<HostedDomain>(await call('POST', `/hosted-domains/${row.id}/reconnect`, owner.jwt));
+    const zone = cf.byName(domain)!;
+    expect(view).toMatchObject({ status: 'pending', nameServers: zone.nameServers, lastError: '' });
+    expect(await rowOf(row.id)).toMatchObject({ zoneId: zone.id, zoneMissingAt: null, syncLeaseUntil: null });
+    expect(cf.calls.filter((entry) => entry === 'POST /zones')).toHaveLength(1);
   });
 
   it('zone 仍在：请 Cloudflare 复查 NS 后核对一次，NS 改回则恢复；不新建 zone', async () => {

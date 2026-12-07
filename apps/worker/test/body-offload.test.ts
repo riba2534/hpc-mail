@@ -232,6 +232,8 @@ describe('读取两种存储形态', () => {
     const jobs = await db.select().from(notificationJobs).where(eq(notificationJobs.messageId, row.id)).all();
     expect(jobs).toHaveLength(1);
     expect((jobs[0]!.payload as { body: string }).body).toBe('Full R2 body for notify');
+    // 同文件后面的用例会跑 5 分钟定时任务，留着这条任务会真的请求 PushDeer，外网不通时等满 10 秒超时
+    await db.delete(notificationJobs).where(eq(notificationJobs.messageId, row.id));
   });
 });
 
