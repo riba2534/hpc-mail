@@ -36,7 +36,7 @@ interface FakeZone {
 }
 
 /** 有状态的假 Cloudflare API：只实现托管域名用到的接口，并记录每次调用 */
-function fakeCloudflare(opts: { dnssec?: string[]; existing?: string[]; createError?: number } = {}) {
+function fakeCloudflare(opts: { dnssec?: string[]; existing?: string[]; createError?: number; deletedZone?: '403/9109' | '400/1001' } = {}) {
   const zones = new Map<string, FakeZone>();
   const calls: string[] = [];
   let seq = 0;
@@ -83,8 +83,8 @@ function fakeCloudflare(opts: { dnssec?: string[]; existing?: string[]; createEr
     }
     const match = path.match(/^\/zones\/([^/]+)(\/.*)?$/);
     const zone = match ? zones.get(match[1]!) : undefined;
-    // 与真实 Cloudflare 一致：不存在的 zone 返回 403/9109，和无权限难以区分
-    if (!zone) return fail(403, 9109, 'Invalid zone identifier');
+    // 与真实 Cloudflare 一致：不存在的 zone 返回 403/9109，和无权限难以区分；已被删除的 zone 也可能返回 400/1001（2026-12 线上实测）
+    if (!zone) return opts.deletedZone === '400/1001' ? fail(400, 1001, 'Invalid zone identifier') : fail(403, 9109, 'Invalid zone identifier');
     const rest = match![2] ?? '';
     if (rest === '' && method === 'GET') return ok(zoneView(zone));
     if (rest === '' && method === 'DELETE') { zones.delete(zone.id); return ok({ id: zone.id }); }
@@ -590,10 +590,10 @@ describe('托管域名的异常与上限', () => {
     expect((await db.select().from(hostedDomains).where(eq(hostedDomains.id, reserved.id)).get())!.zoneId).toBe(cf.zoneByName(domain)!.id);
   });
 
-  it('zone 被外部删除后：已生效的域名间隔复核后标记为已迁走，等待中的域名删除记录；查不到时不做破坏性判断', async () => {
+  it.each(['403/9109', '400/1001'] as const)('zone 被外部删除后（Cloudflare 返回 %s）：已生效的域名间隔复核后标记为已迁走，等待中的域名删除记录；查不到时不做破坏性判断', async (deletedZone) => {
     const f = await fixture();
     // 账户里另有 zone：判定不存在前的可见性自检能列出账户 zone
-    const cf = fakeCloudflare({ existing: [f.domain('elsewhere')] });
+    const cf = fakeCloudflare({ existing: [f.domain('elsewhere')], deletedZone });
     const owner = await f.actor('owner');
     const active = await activeDomain(cf, owner, f.domain('a'));
     cf.zones.delete(cf.zoneByName(f.domain('a'))!.id);
@@ -697,12 +697,14 @@ describe('托管域名的过户与删除', () => {
     expect(again.mailboxCount).toBe(0);
   });
 
-  it('删除时 Cloudflare 失败保留 deleting 状态并拒收，下轮定时任务重试完成', async () => {
+  it('删除时 Cloudflare 失败保留 deleting 状态并拒收；定时任务隔 30 分钟再试，卡住超过 1 天按 error 记日志，恢复后完成', async () => {
     const cf = fakeCloudflare();
     const f = await fixture();
     const owner = await f.actor('owner');
     const domain = f.domain();
     const hosted = await activeDomain(cf, owner, domain);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const original = cf.fetchMock.getMockImplementation()!;
     cf.fetchMock.mockImplementation(async (input, init) => {
       if ((init?.method ?? 'GET') === 'DELETE') return new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message: 'boom' }] }), { status: 500 });
@@ -712,10 +714,43 @@ describe('托管域名的过户与删除', () => {
     const row = (await db.select().from(hostedDomains).where(eq(hostedDomains.id, hosted.id)).get())!;
     expect(row).toMatchObject({ status: 'deleting' });
     expect(row.lastError).toContain('boom');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(`${domain} 删除 Cloudflare 配置失败（已删除中 0 小时`), expect.stringContaining('boom'));
     expect((await receive(`late@${domain}`, `${f.prefix}-late`)).rejected).toEqual(['收件域名已停用']);
+
+    // 刚失败过：下一轮定时任务不再调用 Cloudflare
+    const before = cf.calls.length;
+    await syncDueHostedDomains(runtime);
+    expect(cf.calls).toHaveLength(before);
+
+    // 过了退避时间再试；已删除中超过 1 天仍失败按 error 级别记录
+    await db.update(hostedDomains).set({ checkedAt: new Date(Date.now() - 31 * 60_000), updatedAt: new Date(Date.now() - 2 * 24 * 3_600_000) })
+      .where(eq(hostedDomains.id, hosted.id));
+    await syncDueHostedDomains(runtime);
+    expect(cf.calls.length).toBeGreaterThan(before);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining(`${domain} 删除 Cloudflare 配置失败（已删除中 48 小时`), expect.stringContaining('boom'));
+
     cf.fetchMock.mockImplementation(original);
+    await db.update(hostedDomains).set({ checkedAt: new Date(Date.now() - 31 * 60_000) }).where(eq(hostedDomains.id, hosted.id));
     await syncDueHostedDomains(runtime);
     expect(await db.select().from(hostedDomains).where(eq(hostedDomains.id, hosted.id)).get()).toBeUndefined();
+    warn.mockRestore();
+    error.mockRestore();
+  });
+
+  it('zone 已被 Cloudflare 删除（400/1001）时删除照常完成，不再调用删除 zone', async () => {
+    const f = await fixture();
+    const cf = fakeCloudflare({ existing: [f.domain('elsewhere')], deletedZone: '400/1001' });
+    const owner = await f.actor('owner');
+    const domain = f.domain();
+    const hosted = await activeDomain(cf, owner, domain);
+    await receive(`a@${domain}`, `${f.prefix}-gone1`);
+    const zoneId = cf.zoneByName(domain)!.id;
+    cf.zones.delete(zoneId);
+    await data(await call('DELETE', `/hosted-domains/${hosted.id}`, owner.jwt));
+    expect(await db.select().from(hostedDomains).where(eq(hostedDomains.id, hosted.id)).get()).toBeUndefined();
+    expect(await db.select().from(messages).where(eq(messages.domain, domain)).all()).toEqual([]);
+    expect(cf.calls).toContain(`GET /zones/${zoneId}`);
+    expect(cf.calls).not.toContain(`DELETE /zones/${zoneId}`);
   });
 });
 

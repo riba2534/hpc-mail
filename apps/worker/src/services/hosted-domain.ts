@@ -49,7 +49,10 @@ const CHECK_THROTTLE_MS = 15_000;
 const RESERVATION_STALE_MS = 10 * MINUTE;
 /** 删除时单次定时任务清理邮件的时长上限，剩余的下次继续 */
 const TEARDOWN_PURGE_MS = 8_000;
-/** 核对租约：覆盖单个域名最坏的核对时长（Cloudflare 单次 10 秒超时 × 串行调用数），超时未释放的可被重新领取 */
+/** 删除 Cloudflare 配置失败后，定时任务至少隔这么久再试；删除中超过 TEARDOWN_STUCK_MS 仍失败按 error 级别记日志 */
+const TEARDOWN_RETRY_MS = 30 * MINUTE;
+const TEARDOWN_STUCK_MS = DAY;
+/** 核对租约：覆盖单个域名最坏的核对时长（Cloudflare 单次 10 秒超时 × 串行调用数，重新接入另含一次 30 秒的建 zone），超时未释放的可被重新领取 */
 const SYNC_LEASE_MS = 3 * MINUTE;
 /** 定时巡检单轮的时间预算与并发数；到期没处理的留给下一轮，按 checked_at 最旧优先 */
 const SYNC_BUDGET_MS = 20_000;
@@ -601,6 +604,10 @@ async function teardown(env: Env, creds: CloudflareCredentials, row: HostedRow):
       await deleteZone(creds, zoneId, row.domain, await zoneGuard(env, row));
     }
   } catch (error) {
+    // 进入删除中时写过 updatedAt，之后的失败重试只改 lastError 与 checkedAt，所以它就是开始删除的时间
+    const elapsed = Date.now() - row.updatedAt.getTime();
+    const log = elapsed >= TEARDOWN_STUCK_MS ? console.error : console.warn;
+    log(`托管域名 #${row.id} ${row.domain} 删除 Cloudflare 配置失败（已删除中 ${Math.floor(elapsed / HOUR)} 小时，${TEARDOWN_RETRY_MS / MINUTE} 分钟后重试）:`, errorText(error));
     await createDb(env).update(hostedDomains).set({ lastError: `删除 Cloudflare 配置失败：${errorText(error)}`, checkedAt: new Date() })
       .where(eq(hostedDomains.id, row.id));
     return;
@@ -665,7 +672,8 @@ async function claimOne(env: Env, id: number): Promise<SyncClaim | null> {
  * 每个分支都以 status 等值开头，走 idx_hosted_domains_status
  */
 function dueCondition(now: number): SQL {
-  return sql`(status IN ('provisioning', 'deleting')
+  return sql`(status = 'provisioning'
+    OR (status = 'deleting' AND (last_error = '' OR COALESCE(checked_at, 0) < ${now - TEARDOWN_RETRY_MS}))
     OR (status = 'pending' AND COALESCE(checked_at, 0) < CASE WHEN created_at > ${now - HOUR} THEN ${now - 4 * MINUTE}
       WHEN created_at > ${now - DAY} THEN ${now - 15 * MINUTE} ELSE ${now - HOUR} END)
     OR (status = 'error' AND COALESCE(checked_at, 0) < ${now - 30 * MINUTE})

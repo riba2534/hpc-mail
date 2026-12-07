@@ -3,6 +3,8 @@ import type { Env } from '../types.js';
 
 const CF_API = 'https://api.cloudflare.com/client/v4';
 const CF_TIMEOUT_MS = 10_000;
+/** 建 zone 时 Cloudflare 偶尔要十几秒才返回（2026-12 线上实测 11–16 秒），单独放宽，避免 zone 已建好却按超时处理 */
+const CF_CREATE_ZONE_TIMEOUT_MS = 30_000;
 
 /** 托管域名使用的站长 Cloudflare 凭据；Worker 未配置 cf_api_token / cf_account_id 时为 null（功能关闭） */
 export interface CloudflareCredentials {
@@ -47,7 +49,9 @@ interface CfEnvelope<T> {
   result_info?: { total_count?: number; page?: number; total_pages?: number };
 }
 
-async function cfFetch<T>(creds: CloudflareCredentials, method: string, path: string, body?: unknown): Promise<CfEnvelope<T>> {
+async function cfFetch<T>(
+  creds: CloudflareCredentials, method: string, path: string, body?: unknown, timeoutMs = CF_TIMEOUT_MS,
+): Promise<CfEnvelope<T>> {
   let res: Response;
   try {
     // workerd 不支持 redirect: 'error'，用 manual 并把 3xx 当失败；凭据只发往 api.cloudflare.com
@@ -56,7 +60,7 @@ async function cfFetch<T>(creds: CloudflareCredentials, method: string, path: st
       headers: { Authorization: `Bearer ${creds.token}`, 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: 'manual',
-      signal: AbortSignal.timeout(CF_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     throw new CloudflareApiError(0, [], `Cloudflare API 请求失败：${error instanceof Error ? error.message : String(error)}`);
@@ -77,8 +81,8 @@ async function cfFetch<T>(creds: CloudflareCredentials, method: string, path: st
   return payload;
 }
 
-async function cf<T>(creds: CloudflareCredentials, method: string, path: string, body?: unknown): Promise<T> {
-  return (await cfFetch<T>(creds, method, path, body)).result;
+async function cf<T>(creds: CloudflareCredentials, method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
+  return (await cfFetch<T>(creds, method, path, body, timeoutMs)).result;
 }
 
 export interface CfZone {
@@ -138,11 +142,12 @@ export interface CfSendingDnsStatus {
 }
 
 /**
- * 「可能不存在」：不存在的 zone 返回 403/9109（与无权限难以区分）或 404/7003。只认这几种，其他 403（Token 无权限等）
- * 一律当作失败；即便如此也要再按名称列一次账户里的 zone 并做可见性自检，不凭单次报错做破坏性判断。
+ * 「可能不存在」：不存在的 zone 返回 403/9109（与无权限难以区分）、404/7003，或 400/1001（已被删除的 zone，
+ * 2026-12 线上实测，含 Cloudflare 自动删除的已迁走 zone）。只认这几种，其他 403（Token 无权限等）一律当作失败；
+ * 即便如此也要再按名称列一次账户里的 zone 并做可见性自检，不凭单次报错做破坏性判断。
  */
 const maybeMissing = (error: unknown) => error instanceof CloudflareApiError
-  && (error.status === 404 || error.has(7003, 9109));
+  && (error.status === 404 || error.has(1001, 7003, 9109));
 
 /**
  * 超时、网络错误、5xx、限流，以及 2xx/3xx 但响应体解析失败或 success:false：结果不确定（请求可能已生效），
@@ -198,7 +203,7 @@ export async function findZone(creds: CloudflareCredentials, name: string): Prom
 }
 
 export function createZone(creds: CloudflareCredentials, name: string): Promise<CfZone> {
-  return cf<CfZone>(creds, 'POST', '/zones', { name, account: { id: creds.accountId }, type: 'full' });
+  return cf<CfZone>(creds, 'POST', '/zones', { name, account: { id: creds.accountId }, type: 'full' }, CF_CREATE_ZONE_TIMEOUT_MS);
 }
 
 /**
