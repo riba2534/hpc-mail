@@ -275,6 +275,31 @@ describe('SettingsPage 域名托管', () => {
     );
     client.clear();
   });
+
+  it('数量额度没有本站自定的上限：超过 1000 的值原样保留并提交', async () => {
+    mocks.update.mockClear();
+    const { client } = mount();
+    const perUser = await screen.findByRole('spinbutton', { name: /每人最多托管域名数/ });
+    const pendingPerUser = screen.getByRole('spinbutton', { name: /每人同时等待生效数/ });
+    const pendingTotal = screen.getByRole('spinbutton', { name: /全站同时等待生效数/ });
+    const autoClaim = screen.getByRole('spinbutton', { name: /每域自动认领上限/ });
+    for (const input of [perUser, pendingPerUser, pendingTotal, autoClaim]) expect(input).not.toHaveAttribute('max');
+    fireEvent.change(perUser, { target: { value: '5000' } });
+    fireEvent.change(pendingPerUser, { target: { value: '300' } });
+    fireEvent.change(pendingTotal, { target: { value: '20000' } });
+    fireEvent.change(autoClaim, { target: { value: '250000' } });
+    expect(perUser).toHaveValue(5000);
+    expect(pendingTotal).toHaveValue(20000);
+    fireEvent.click(screen.getByRole('button', { name: '保存更改' }));
+    await waitFor(() =>
+      expect(mocks.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hosted_domains: expect.objectContaining({ maxPerUser: 5000, maxPendingPerUser: 300, maxPendingTotal: 20000, autoClaimLimit: 250000 }),
+        }),
+      ),
+    );
+    client.clear();
+  });
 });
 
 describe('SettingsPage 转发中转配额', () => {

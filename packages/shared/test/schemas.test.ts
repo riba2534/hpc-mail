@@ -260,13 +260,24 @@ describe('AI 模型与翻译契约', () => {
 });
 
 describe('托管域名设置', () => {
-  it('自动认领上限默认 0（不限），可设为 0–100000', () => {
+  it('自动认领上限默认 0（不限），可设为任意非负整数', () => {
     const base = { enabled: true, maxPerUser: 3, maxPendingPerUser: 1, maxPendingTotal: 10, pendingDays: 7 };
     expect(hostedDomainsSettingSchema.parse(base).autoClaimLimit).toBe(0);
     expect(DEFAULT_SETTINGS.hosted_domains.autoClaimLimit).toBe(0);
     expect(hostedDomainsSettingSchema.parse({ ...base, autoClaimLimit: 0 }).autoClaimLimit).toBe(0);
     expect(hostedDomainsSettingSchema.parse({ ...base, autoClaimLimit: 500 }).autoClaimLimit).toBe(500);
-    for (const bad of [-1, 100001, 1.5]) expect(hostedDomainsSettingSchema.safeParse({ ...base, autoClaimLimit: bad }).success).toBe(false);
+    expect(hostedDomainsSettingSchema.parse({ ...base, autoClaimLimit: 100001 }).autoClaimLimit).toBe(100001);
+    for (const bad of [-1, 1.5, 2 ** 53]) expect(hostedDomainsSettingSchema.safeParse({ ...base, autoClaimLimit: bad }).success).toBe(false);
+  });
+
+  it('托管数量额度没有本站自定的上限：超过 1000 合法，仍要求整数且不低于下限', () => {
+    const base = { enabled: true, maxPerUser: 3, maxPendingPerUser: 1, maxPendingTotal: 10, pendingDays: 7, autoClaimLimit: 0 };
+    expect(hostedDomainsSettingSchema.parse({ ...base, maxPerUser: 5000, maxPendingPerUser: 500, maxPendingTotal: 20000 }))
+      .toMatchObject({ maxPerUser: 5000, maxPendingPerUser: 500, maxPendingTotal: 20000 });
+    expect(hostedDomainsSettingSchema.parse({ ...base, maxPerUser: 0 }).maxPerUser).toBe(0);
+    for (const bad of [{ maxPerUser: -1 }, { maxPendingPerUser: 0 }, { maxPendingTotal: 0 }, { maxPerUser: 1.5 }, { pendingDays: 29 }]) {
+      expect(hostedDomainsSettingSchema.safeParse({ ...base, ...bad }).success, JSON.stringify(bad)).toBe(false);
+    }
   });
 });
 
