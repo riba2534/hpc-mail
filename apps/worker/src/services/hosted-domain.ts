@@ -631,8 +631,12 @@ async function teardown(env: Env, creds: CloudflareCredentials, row: HostedRow):
     const orphan = row.zoneId ? null : await findZone(creds, row.domain);
     const zoneId = row.zoneId ?? (orphan && zoneCreatedSince(orphan, row.createdAt) ? orphan.id : null);
     if (zoneId) {
-      // 发信接入随 zone 删除，单独删除失败不阻塞
-      if (row.sendingTag) await deleteSendingSubdomain(creds, zoneId, row.sendingTag).catch(() => undefined);
+      // 发信接入随 zone 删除，单独删除失败不阻塞；限流时不再继续发删除 zone 的请求
+      if (row.sendingTag) {
+        await deleteSendingSubdomain(creds, zoneId, row.sendingTag).catch((error: unknown) => {
+          if (isThrottled(error)) throw error;
+        });
+      }
       await deleteZone(creds, zoneId, row.domain, await zoneGuard(env, row));
     }
   } catch (error) {
