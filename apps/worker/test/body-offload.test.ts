@@ -457,6 +457,37 @@ describe('历史正文回填', () => {
     vi.restoreAllMocks();
   });
 
+  it('本轮拖过租约期、对象已被转入清理并删除：不把指针指向已删对象，D1 全文保留并记为失败重试', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await resetProgress();
+    const o = await owner('lease-lost');
+    const row = await legacy({ address: o.address, bodyHtml: '<p>lease lost</p>' });
+    let lost = '';
+    let written = '';
+    const racing = withR2({
+      afterPut: async (name) => {
+        if (!isAttemptKey(name, `msg-${row.id}`)) return;
+        lost = name;
+        written = await (await env.r2.get(name))!.text();
+        // 模拟回读之后、提交之前：租约到期转入台账、清理器随即删掉对象（此时还没有任何行引用它）
+        await env.db.prepare('DELETE FROM delivery_object_leases WHERE r2_key = ?1').bind(name).run();
+        await env.r2.delete(name);
+      },
+      // 回读仍拿到刚写入的内容（删除发生在回读之后）
+      get: (name) => (name === lost ? { text: async () => written } as unknown as R2ObjectBody : undefined),
+    });
+
+    await offloadMailBodies(racing);
+    expect(lost).not.toBe('');
+    expect(await rowOf(row.id)).toMatchObject({ bodyR2Key: null, bodyHtml: '<p>lease lost</p>' });
+    expect((await getMessageDetail(env, o.viewer, row.id)).bodyHtml).toBe('<p>lease lost</p>');
+    expect(await offloadMailBodies(env, Date.now() + 7 * HOUR)).toBe(1);
+    const key = (await rowOf(row.id)).bodyR2Key!;
+    expect(key).not.toBe(lost);
+    expect(await r2Json(key)).toEqual({ text: '', html: '<p>lease lost</p>' });
+    vi.restoreAllMocks();
+  });
+
   it('提交前中断：行与游标不变；下一次续跑完成；中断留下的对象在租约到期后按引用回收', async () => {
     await resetProgress();
     const o = await owner('interrupted');

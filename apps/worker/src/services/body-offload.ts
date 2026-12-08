@@ -113,17 +113,19 @@ function searchText(full: StoredBody): string {
 }
 
 /** 写 R2 并回读逐字节比对，返回 D1 改写语句 */
-async function moveRow(env: Env, plan: Extract<Plan, { kind: 'move' }>): Promise<D1PreparedStatement> {
+async function moveRow(env: Env, plan: Extract<Plan, { kind: 'move' }>, leaseToken: string): Promise<D1PreparedStatement> {
   const payload = JSON.stringify({ text: plan.text, html: plan.html } satisfies StoredBody);
   await env.r2.put(plan.key, payload, { httpMetadata: { contentType: 'application/json' } });
   const stored = await env.r2.get(plan.key);
   if (!stored) throw new Error('R2 回读不到刚写入的正文');
   if ((await stored.text()) !== payload) throw new Error('R2 回读内容与 D1 正文不一致');
-  // 行在读取后被改写（旧版本修复、外发改正文）时长度对不上，本次不改，留给下一轮重读
+  // 行在读取后被改写（旧版本修复、外发改正文）时长度对不上，本次不改，留给下一轮重读。
+  // 本轮租约必须还在：这一轮拖过租约期时对象可能已转入清理台账并被删除，不能再把指针指向它
   return env.db.prepare(`UPDATE messages SET body_r2_key = ?1, body_text = ?2, body_html = ''
     WHERE id = ?3 AND body_r2_key IS NULL
-      AND length(CAST(body_text AS BLOB)) = ?4 AND length(CAST(body_html AS BLOB)) = ?5`)
-    .bind(plan.key, searchText(plan), plan.id, encoder.encode(plan.text).length, encoder.encode(plan.html).length);
+      AND length(CAST(body_text AS BLOB)) = ?4 AND length(CAST(body_html AS BLOB)) = ?5
+      AND EXISTS (SELECT 1 FROM delivery_object_leases WHERE r2_key = ?1 AND token = ?6)`)
+    .bind(plan.key, searchText(plan), plan.id, encoder.encode(plan.text).length, encoder.encode(plan.html).length, leaseToken);
 }
 
 /** 正文已在 R2：核对 R2 是 D1 预览的全文后，只缩小 D1 列 */
@@ -185,7 +187,7 @@ export async function offloadMailBodies(env: Env, now = Date.now()): Promise<num
   const failures = new Map<number, string>();
   await runLimited(plans, R2_CONCURRENCY, async (plan) => {
     try {
-      updates.push({ plan, statement: plan.kind === 'move' ? await moveRow(env, plan) : await shrinkRow(env, plan) });
+      updates.push({ plan, statement: plan.kind === 'move' ? await moveRow(env, plan, leaseToken) : await shrinkRow(env, plan) });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       failures.set(plan.id, message.slice(0, 200));
