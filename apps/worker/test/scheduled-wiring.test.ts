@@ -22,6 +22,8 @@ describe('每日维护接入本期新增的清理', () => {
     await bumpCounter(env, FORWARD_RELAY_USER_SCOPE, '7', oldDay);
     await bumpCounter(env, 'login-fail', 'wiring', oldLogin);
     await bumpCounter(env, FORWARD_RELAY_SCOPE, 'instance', dayWindow());
+    // 旧版转发计数 fwd 只剩历史行，同样按天回收
+    await bumpCounter(env, 'fwd', 'legacy.example', oldDay);
 
     await runScheduled(env, true);
 
@@ -32,6 +34,7 @@ describe('每日维护接入本期新增的清理', () => {
     expect((await readCounter(env, FORWARD_RELAY_SCOPE, 'instance', oldDay)).count).toBe(0);
     expect((await readCounter(env, FORWARD_RELAY_USER_SCOPE, '7', oldDay)).count).toBe(0);
     expect((await readCounter(env, 'login-fail', 'wiring', oldLogin)).count).toBe(0);
+    expect((await readCounter(env, 'fwd', 'legacy.example', oldDay)).count).toBe(0);
     expect((await readCounter(env, FORWARD_RELAY_SCOPE, 'instance', dayWindow())).count).toBe(1);
   });
 

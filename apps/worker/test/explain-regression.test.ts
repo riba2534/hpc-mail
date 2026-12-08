@@ -10,6 +10,8 @@ import { listMailboxes, resolveNotifyOwnerIds } from '../src/services/mailbox.js
 import { purgeStatements } from '../src/services/message-lifecycle.js';
 import { DUE_DRAFTS_CLAIM_SQL, STALE_DRAFTS_SQL } from '../src/services/drafts.js';
 import { CLEANUP_JOBS_SQL } from '../src/services/storage-cleanup.js';
+import { NOTIFICATION_CLEANUP_SQL, NOTIFICATION_REPAIR_SQL } from '../src/services/notification-jobs.js';
+import { TRIM_SESSIONS_SQL } from '../src/services/session.js';
 import { anyOnboardingSql, hostedTakenSql, onboardingActiveSql } from '../src/services/domain-occupancy.js';
 import { syncDueOnboarding } from '../src/services/system-domain.js';
 import { occupancyFacts } from '../src/services/zone-catalog.js';
@@ -883,5 +885,29 @@ describe('执行计划回归：托管域名巡检领取', () => {
     const probes = await plan(/^select "zone_id" from "hosted_domains"/i);
     expect(probes).toContain('idx_hosted_domains_status (status=?)');
     expect(probes).not.toContain('TEMP B-TREE');
+  });
+});
+
+describe('执行计划回归：通知补录、终态清理与会话上限', () => {
+  const plan = async (query: string, params: unknown[]) =>
+    (await env.db.prepare(`EXPLAIN QUERY PLAN ${query}`).bind(...params).all<{ detail: string }>()).results.map((row) => row.detail).join(' | ');
+
+  it('补录加了最小等待后仍只走待补录部分索引，收件时间上限是索引区间、不另排序', async () => {
+    const repair = await plan(NOTIFICATION_REPAIR_SQL, [Date.now() - 90_000, 30]);
+    expect(repair).toContain('SEARCH messages USING INDEX idx_messages_notification_outbox (created_at<?)');
+    expect(repair).not.toMatch(/TEMP B-TREE|SCAN messages\b/);
+  });
+
+  it('终态清理按 status 走 idx_notification_due、按主键删，不扫 notification_jobs 全表', async () => {
+    const cleanup = await plan(NOTIFICATION_CLEANUP_SQL, [Date.now(), 500]);
+    expect(cleanup).toContain('idx_notification_due (status=?)');
+    expect(cleanup).not.toMatch(/SCAN notification_jobs\b/);
+  });
+
+  it('登录时吊销超出上限的会话只按 idx_sessions_user 读这个用户的会话', async () => {
+    const trim = await plan(TRIM_SESSIONS_SQL, [1, 'sid', Date.now(), 50]);
+    expect(trim).toMatch(/^SEARCH sessions USING INDEX idx_sessions_user \(user_id=\?\)/);
+    expect(trim).toContain('SEARCH kept USING INDEX idx_sessions_user (user_id=?)');
+    expect(trim).not.toMatch(/SCAN (sessions|kept|fresh)\b/);
   });
 });

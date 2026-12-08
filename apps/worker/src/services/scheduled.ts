@@ -309,8 +309,9 @@ async function runMaintenance(env: Env, report: StepReport[]): Promise<void> {
   // 计数器：外发/转发/翻译配额按天、各类限流按分钟窗口，按窗口单位分组回收过期行；新增计数 scope 要加进对应分组。
   // auth-user/auth-global/api-user/api-global 已由 Rate Limiting binding 计数，只剩升级前写入的旧行待回收
   await step(report, 'counters', async () => {
+    // fwd 是旧版转发计数（已拆成 fwd-domain/fwd-target），只剩历史行待回收
     await purgeCounters(env, [
-      OUTBOUND_QUOTA_SCOPE, 'fwd-domain', 'fwd-target', FORWARD_RELAY_SCOPE, FORWARD_RELAY_USER_SCOPE, 'ai-extract', TRANSLATE_CHARS_SCOPE,
+      OUTBOUND_QUOTA_SCOPE, 'fwd', 'fwd-domain', 'fwd-target', FORWARD_RELAY_SCOPE, FORWARD_RELAY_USER_SCOPE, 'ai-extract', TRANSLATE_CHARS_SCOPE,
       FORWARD_CONFIRM_SCOPE,
     ], dayWindow(new Date(Date.now() - 3 * DAY_MS)));
     await purgeCounters(env, [

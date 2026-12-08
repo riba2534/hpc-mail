@@ -8,6 +8,7 @@ import type { Env, ExecCtx } from '../types.js';
 import { revokeAllApiKeysQuery } from './api-key.js';
 import { avatarUrl } from './avatar.js';
 import { getSettingsFresh } from './setting.js';
+import { releaseDrafts } from './upload.js';
 
 type UserRow = typeof users.$inferSelect;
 
@@ -196,7 +197,8 @@ export async function updateUser(
 }
 
 /**
- * 删除用户：级联清理 mailboxes / mailbox_shares / api_keys / stars / 头像 R2 对象，避免僵尸数据。
+ * 删除用户：级联清理 mailboxes / mailbox_shares / api_keys / stars / 会话 / 草稿与草稿附件 / Webhook 端点与投递 /
+ * 转发确认 / 通知任务 / 头像 R2 对象，避免僵尸数据。
  * messages 不动（仍按 address 归属，随地址回未认领态）。
  */
 export async function deleteUser(env: Env, actingUserId: number, id: number, ctx?: ExecCtx | null): Promise<void> {
@@ -217,8 +219,24 @@ export async function deleteUser(env: Env, actingUserId: number, id: number, ctx
   }
 
   // D1 batch 作为一个事务提交：最后管理员触发器若拒绝 DELETE，前面的关联清理也会整体回滚。
+  let uploads: { r2_key: string; upload_id: string }[];
   try {
-    await env.db.batch([
+    const [pending] = await env.db.batch([
+      // 未完成的分片上传没有对象可删，事务提交后逐个 abort
+      env.db.prepare(`SELECT r2_key, upload_id FROM draft_attachments
+        WHERE user_id = ? AND status = 'uploading' AND upload_id IS NOT NULL`).bind(id),
+      // 草稿正文与草稿附件的对象登记清理台账，与删行同一事务；清理器删除前按引用复核，仍被发件行等引用的不删
+      env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key)
+        SELECT body_r2_key FROM drafts WHERE user_id = ? AND body_r2_key IS NOT NULL`).bind(id),
+      ...releaseDrafts(env, 'user_id = ?', [id]),
+      env.db.prepare('DELETE FROM drafts WHERE user_id = ?').bind(id),
+      env.db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(id),
+      // 投递按端点索引删（投递的 user_id 与端点所有者相同，没有单独的索引）
+      env.db.prepare('DELETE FROM webhook_deliveries WHERE endpoint_id IN (SELECT id FROM webhook_endpoints WHERE user_id = ?)').bind(id),
+      env.db.prepare('DELETE FROM webhook_endpoints WHERE user_id = ?').bind(id),
+      env.db.prepare('DELETE FROM forward_confirmations WHERE user_id = ?').bind(id),
+      // 通知任务按归属人一行一条（多个管理员各自一行），只删这个用户自己的
+      env.db.prepare('DELETE FROM notification_jobs WHERE user_id = ?').bind(id),
       env.db.prepare('DELETE FROM hosted_domain_members WHERE user_id = ?').bind(id),
       env.db.prepare('DELETE FROM mailbox_shares WHERE user_id = ?').bind(id),
       env.db
@@ -229,18 +247,24 @@ export async function deleteUser(env: Env, actingUserId: number, id: number, ctx
       env.db.prepare('DELETE FROM stars WHERE user_id = ?').bind(id),
       env.db.prepare('DELETE FROM users WHERE id = ?').bind(id),
     ]);
+    uploads = (pending?.results ?? []) as { r2_key: string; upload_id: string }[];
   } catch (error) {
     if (isLastAdminConstraint(error)) {
       throw new AppError('forbidden', '至少保留一个可用管理员，无法执行此操作');
     }
     throw error;
   }
-  if (target.avatarKey) {
-    // 头像对象尽力删除：有 ctx 时放进 waitUntil，不阻塞响应
-    const removal = env.r2.delete(target.avatarKey).catch((e: unknown) => {
+  // 头像对象与未完成的分片上传尽力清理：有 ctx 时放进 waitUntil，不阻塞响应
+  const removals = [
+    ...(target.avatarKey ? [env.r2.delete(target.avatarKey).catch((e: unknown) => {
       console.error('删除用户头像对象失败:', e);
-    });
-    if (ctx) ctx.waitUntil(removal);
-    else await removal;
-  }
+    })] : []),
+    ...uploads.map((upload) => env.r2.resumeMultipartUpload(upload.r2_key, upload.upload_id).abort().catch((e: unknown) => {
+      console.error('删除用户：abort multipart 失败:', e);
+    })),
+  ];
+  if (!removals.length) return;
+  const removal = Promise.all(removals).then(() => undefined);
+  if (ctx) ctx.waitUntil(removal);
+  else await removal;
 }

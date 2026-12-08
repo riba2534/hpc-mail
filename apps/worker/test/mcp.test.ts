@@ -187,6 +187,8 @@ describe('MCP tools/list', () => {
       expect(item.inputSchema).not.toHaveProperty('$schema');
       expect(item.title.length).toBeGreaterThan(0);
       expect(item.description).toMatch(/\/v1\//);
+      // 描述里的常量要插值成数字，不能把模板占位符原样发给 Agent
+      expect(item.description, item.name).not.toContain('${');
     }
     const byName = Object.fromEntries(tools.map((item) => [item.name, item]));
     expect(byName.send_email!.inputSchema.required).toEqual(['from', 'to', 'subject']);
@@ -199,6 +201,8 @@ describe('MCP tools/list', () => {
     expect(byName.release_mailbox!.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
     for (const name of ['send_email', 'reply_email']) expect(byName[name]!.annotations, name).toMatchObject({ readOnlyHint: false, openWorldHint: true, idempotentHint: false });
     expect(byName.claim_mailbox!.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false });
+    // 读信与等信的正文上限写成实际数字
+    for (const name of ['get_message', 'wait_for_message']) expect(byName[name]!.description, name).toContain(`超过 ${DETAILED_BODY_CHARS} 字符`);
   });
 });
 

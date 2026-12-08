@@ -140,7 +140,7 @@ describe('持久通知队列', () => {
   it('同一邮件按主人启用通道去重入队，存有限正文', async () => {
     const id = await seed('notify-dedupe');
     await updateUserNotifyPrefs(env, id, { pushdeer: pd, webhook });
-    const input = { ...mail(101, [id]), text: 'x'.repeat(8000) };
+    const input = { ...mail(await seedMessage('notify-dedupe@hpc.email'), [id]), text: 'x'.repeat(8000) };
     expect(await enqueueMailNotifications(env, null, input)).toHaveLength(2);
     expect(await enqueueMailNotifications(env, null, input)).toHaveLength(0);
     const rows = await createDb(env).select().from(notificationJobs).where(eq(notificationJobs.userId, id));
@@ -154,7 +154,7 @@ describe('持久通知队列', () => {
   it('一个 pending PushDeer 不阻塞健康 Webhook', async () => {
     const id = await seed('notify-independent');
     await updateUserNotifyPrefs(env, id, { pushdeer: pd, webhook });
-    const ids = await enqueueMailNotifications(env, null, mail(102, [id]));
+    const ids = await enqueueMailNotifications(env, null, mail(await seedMessage('notify-independent@hpc.email'), [id]));
     let release!: (response: Response) => void;
     const pending = new Promise<Response>(resolve => { release = resolve; });
     let webhookSent!: () => void;
@@ -175,7 +175,7 @@ describe('持久通知队列', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const id = await seed('notify-retry-policy');
     await updateUserNotifyPrefs(env, id, { pushdeer: pd, webhook });
-    const ids = await enqueueMailNotifications(env, null, mail(103, [id]));
+    const ids = await enqueueMailNotifications(env, null, mail(await seedMessage('notify-retry-policy@hpc.email'), [id]));
     let pdRequests = 0;
     let webhookRequests = 0;
     vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
@@ -197,7 +197,7 @@ describe('持久通知队列', () => {
   it('并发 processor 原子认领，同一任务只发送一次', async () => {
     const id = await seed('notify-claim');
     await updateUserNotifyPrefs(env, id, { webhook });
-    const ids = await enqueueMailNotifications(env, null, mail(104, [id]));
+    const ids = await enqueueMailNotifications(env, null, mail(await seedMessage('notify-claim@hpc.email'), [id]));
     const fetchMock = vi.fn(async () => Response.json({ ok: true }));
     vi.stubGlobal('fetch', fetchMock);
     const results = await Promise.all([processNotificationJobs(env, { jobIds: ids }), processNotificationJobs(env, { jobIds: ids })]);
@@ -209,7 +209,7 @@ describe('持久通知队列', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const id = await seed('notify-status-write');
     await updateUserNotifyPrefs(env, id, { pushdeer: pd, webhook });
-    const ids = await enqueueMailNotifications(env, null, mail(111, [id]));
+    const ids = await enqueueMailNotifications(env, null, mail(await seedMessage('notify-status-write@hpc.email'), [id]));
     let fault = true;
     const faultEnv = { ...env, db: { ...env.db, prepare(query: string) {
       if (fault && query.startsWith('update "notification_jobs"') && query.includes('"last_http_status" = ')) {
@@ -248,7 +248,7 @@ describe('持久通知队列', () => {
     for (let i = 0; i < 8; i++) {
       const id = await seed(`notify-claim-each-${i}`);
       await updateUserNotifyPrefs(env, id, { webhook });
-      ids.push(...await enqueueMailNotifications(env, null, mail(500 + i, [id])));
+      ids.push(...await enqueueMailNotifications(env, null, mail(await seedMessage(`notify-claim-each-${i}@hpc.email`), [id])));
     }
     expect(ids).toHaveLength(8);
     const run = processNotificationJobs(env, { jobIds: ids, concurrency: 4 });
@@ -264,7 +264,7 @@ describe('持久通知队列', () => {
   it('jobIds 达到 90 个时每条语句的绑定参数不超过 D1 的 100 上限', async () => {
     const id = await seed('notify-bind-limit');
     await updateUserNotifyPrefs(env, id, { pushdeer: pd, webhook });
-    const real = await enqueueMailNotifications(env, null, mail(601, [id]));
+    const real = await enqueueMailNotifications(env, null, mail(await seedMessage('notify-bind-limit@hpc.email'), [id]));
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 0 })));
     const jobIds = [...real, ...Array.from({ length: 90 - real.length }, (_, i) => 9_000_000 + i)];
     // 记录真正绑定到 D1 的参数个数（drizzle 每条语句都经 prepare → bind）
@@ -289,7 +289,7 @@ describe('持久通知队列', () => {
   it('过期 processing 标为 unknown，不自动重复投递', async () => {
     const id = await seed('notify-unknown');
     await updateUserNotifyPrefs(env, id, { pushdeer: pd });
-    const ids = await enqueueMailNotifications(env, null, mail(105, [id]));
+    const ids = await enqueueMailNotifications(env, null, mail(await seedMessage('notify-unknown@hpc.email'), [id]));
     await createDb(env).update(notificationJobs).set({ status: 'processing', attempts: 1, updatedAt: new Date(Date.now() - 3 * 60_000) }).where(eq(notificationJobs.id, ids[0]!));
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -332,7 +332,7 @@ describe('持久通知队列', () => {
   it('清理旧完成记录但保留未处理任务', async () => {
     const id = await seed('notify-cleanup');
     await updateUserNotifyPrefs(env, id, { webhook });
-    const ids = await enqueueMailNotifications(env, null, mail(109, [id]));
+    const ids = await enqueueMailNotifications(env, null, mail(await seedMessage('notify-cleanup@hpc.email'), [id]));
     await createDb(env).update(notificationJobs).set({ createdAt: new Date(0) }).where(eq(notificationJobs.id, ids[0]!));
     await recordDeliveryResult(env, { userId: id, messageId: 110, channel: 'forward', status: 'failed' });
     await createDb(env).update(notificationJobs).set({ createdAt: new Date(0) }).where(and(eq(notificationJobs.userId, id), eq(notificationJobs.channel, 'forward')));
@@ -349,10 +349,11 @@ describe('持久通知队列', () => {
     await updateUserNotifyPrefs(env, originalOwner, { pushdeer: pd });
     await updateUserNotifyPrefs(env, laterOwner, { pushdeer: pd });
     const db = createDb(env);
+    // 补录只看收妥满 90 秒的邮件
     const [message] = await db.insert(messages).values({ direction: 'inbound', address: 'repair@hpc.email', domain: 'hpc.email', status: 'received',
-      notifyOwnerIds: [originalOwner], subject: 'Repair original owner', bodyText: 'test body' }).returning();
+      notifyOwnerIds: [originalOwner], subject: 'Repair original owner', bodyText: 'test body', createdAt: new Date(Date.now() - 5 * 60_000) }).returning();
     const faultEnv = { ...env, db: { ...env.db, prepare(query: string) {
-      if (query.startsWith('insert into "notification_jobs"')) throw new Error('temporary D1 failure');
+      if (/^insert into "?notification_jobs/i.test(query.trim())) throw new Error('temporary D1 failure');
       return env.db.prepare(query);
     }, batch: env.db.batch.bind(env.db), exec: env.db.exec.bind(env.db) } };
     await enqueueMailNotifications(faultEnv as any, null, { ...mail(message!.id, [originalOwner]), message: { ...mail(message!.id, [originalOwner]).message, address: 'repair@hpc.email' } });

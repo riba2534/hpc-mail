@@ -235,7 +235,7 @@ export const TOOLS: { [N in McpToolName]: ToolDefinition<N> } = {
   },
   wait_for_message: {
     title: '等待新邮件',
-    description: '等待下一封新来信（GET /v1/messages/wait，需要 mail.read），最长 timeout 秒（默认 25，最大 50）。先用 search_messages 取最新一封的 id 作为 afterId，再触发对方发信；命中时返回 id 大于 afterId、符合全部条件的最早一封，超时返回 message=null。无论是否命中，都用返回的 scannedThroughId 作为下一次的 afterId。等验证码时加 hasCode=true，并用 address、from 或 subjectContains 收窄范围；detailed 时命中的邮件带正文，bodyText、bodyHtml 各自超过 ${DETAILED_BODY_CHARS} 字符时截断并标 bodyTruncated=true，与 get_message 相同。',
+    description: `等待下一封新来信（GET /v1/messages/wait，需要 mail.read），最长 timeout 秒（默认 25，最大 50）。先用 search_messages 取最新一封的 id 作为 afterId，再触发对方发信；命中时返回 id 大于 afterId、符合全部条件的最早一封，超时返回 message=null。无论是否命中，都用返回的 scannedThroughId 作为下一次的 afterId。等验证码时加 hasCode=true，并用 address、from 或 subjectContains 收窄范围；detailed 时命中的邮件带正文，bodyText、bodyHtml 各自超过 ${DETAILED_BODY_CHARS} 字符时截断并标 bodyTruncated=true，与 get_message 相同。`,
     annotations: READ_ONLY,
     run: async (rest, args) => {
       const found = await rest<WaitMessageResult>({ method: 'GET', path: '/v1/messages/wait', query: mcpWaitQuery(args) });
