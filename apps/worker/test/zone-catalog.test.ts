@@ -1,8 +1,9 @@
 import { env } from 'cloudflare:test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SystemDomainHiddenZones, SystemDomainZone, SystemDomainZonesView } from '@hpc-mail/shared';
+import { bumpCounter } from '../src/services/rate-counter.js';
 import { updateSettings } from '../src/services/setting.js';
-import { SYSTEM_DOMAIN_CF_WINDOW_MINUTES } from '../src/services/zone-catalog.js';
+import { cfWindow, SYSTEM_DOMAIN_CF_SCOPE, SYSTEM_DOMAIN_CF_WINDOW_MINUTES } from '../src/services/zone-catalog.js';
 import { FAKE_WORKER, fakeCloudflare, type FakeCloudflare } from './support/fake-cloudflare.js';
 import { actor, auditActions, call, data, errorOf, insertTask, resetSystemDomains } from './support/system-domains.js';
 
@@ -113,7 +114,8 @@ describe('zone 分类', () => {
     const f = await resetSystemDomains();
     cf = fakeCloudflare({ zones: Array.from({ length: 12 }, (_, i) => ({ name: f.domain(`a${String(i).padStart(2, '0')}`) })) });
     const admin = await actor('zc-admin');
-    // 列表 1 页 + 每个 zone 预占 10 次：第 10 个会超过 100
+    // 列表记在自己的额度上；接入任务已用 10 次 + 每个 zone 预占 10 次：第 10 个会超过 100
+    await bumpCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(), 10);
     const view = await zones(admin.jwt);
     expect(checked(view)).toBe(9);
     expect(view.zones.slice(0, 9).every((zone) => zone.readiness?.verdict === 'ready')).toBe(true);
@@ -159,9 +161,15 @@ describe('隐藏列表', () => {
       ['system_domain.hide', admin.username], ['system_domain.unhide', admin.username],
     ]);
 
+    // 不限个数：已有 500 个（原上限）时仍能继续隐藏
     await env.db.prepare(`UPDATE settings SET value = ? WHERE key = 'system_domains'`)
       .bind(JSON.stringify({ hiddenZones: Array.from({ length: 500 }, (_, i) => `h${i}.test`), revision: 9 })).run();
-    expect((await errorOf(await put({ domain, hidden: true, expectedRevision: 9 }), 400)).message).toBe('最多隐藏 500 个域名');
+    expect((await data<SystemDomainHiddenZones>(await put({ domain, hidden: true, expectedRevision: 9 }))).hiddenZones).toHaveLength(501);
+    // 只按单行存储体积兜底
+    const huge = Array.from({ length: 40_000 }, (_, i) => `hidden-zone-${String(i).padStart(6, '0')}.example.test`);
+    await env.db.prepare(`UPDATE settings SET value = ? WHERE key = 'system_domains'`)
+      .bind(JSON.stringify({ hiddenZones: huge, revision: 20 })).run();
+    expect((await errorOf(await put({ domain, hidden: true, expectedRevision: 20 }), 400)).message).toBe('隐藏列表超过存储上限，请先恢复一些不再需要隐藏的域名');
   });
 });
 

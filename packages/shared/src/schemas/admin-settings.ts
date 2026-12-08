@@ -180,19 +180,20 @@ export interface AiModelTestResult {
 /**
  * 用户托管域名：Worker 配置了 Cloudflare 凭据（cf_api_token / cf_account_id）时才可用。
  * pending 额度保护站长账户：Cloudflare 在账户超过 50 个 zone 且 pending 多于 active 时禁止新增。
+ * 数量类额度没有本站自定的上限，能托管多少以站长 Cloudflare 账户为准（zod 4 的 int 只接受安全整数）。
  */
 export const hostedDomainsSettingSchema = z.object({
   enabled: z.boolean(),
   /** 普通用户最多拥有的托管域名数（0=不限；管理员不受限） */
-  maxPerUser: z.number().int().min(0).max(1000),
+  maxPerUser: z.number().int().min(0),
   /** 普通用户同时处于等待 NS 生效的域名数 */
-  maxPendingPerUser: z.number().int().min(1).max(100),
+  maxPendingPerUser: z.number().int().min(1),
   /** 全站同时处于等待 NS 生效的域名数（含管理员） */
-  maxPendingTotal: z.number().int().min(1).max(1000),
+  maxPendingTotal: z.number().int().min(1),
   /** 等待 NS 生效的天数，到期自动删除 zone（Cloudflare Free 计划 28 天后也会删除） */
   pendingDays: z.number().int().min(1).max(28),
   /** 未认领地址的来信自动认领给域名所有者。0（默认）不限；设为正数时，域内地址达到该数后不再自动认领、新地址来信拒收（手动认领始终不受限） */
-  autoClaimLimit: z.number().int().min(0).max(100000).default(0),
+  autoClaimLimit: z.number().int().min(0).default(0),
 });
 
 /**

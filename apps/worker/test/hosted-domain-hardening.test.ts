@@ -12,12 +12,14 @@ import {
 import {
   HOSTED_CHECK_RATE_SCOPE, HOSTED_CREATE_RATE_SCOPE, HOSTED_DNS_SITE_RATE_SCOPE, syncDueHostedDomains, syncHostedDomain,
 } from '../src/services/hosted-domain.js';
+import { hasDnssec } from '../src/services/domain-check.js';
 import { handleInbound } from '../src/services/inbound.js';
 import { minuteWindow, readCounter } from '../src/services/rate-counter.js';
 import { createSession } from '../src/services/session.js';
 import { updateSettings } from '../src/services/setting.js';
 import { TEST_PASSWORD, testPasswordHash } from './key-helpers.js';
 import type { Env } from '../src/types.js';
+import migration0035 from '../migrations/0035_hosted_domain_pending_since.sql?raw';
 
 const app = createApp();
 const db = createDb(env);
@@ -50,6 +52,10 @@ function fakeCloudflare() {
     blind: false, forbidden: new Set<string>(), createMode: 'ok' as 'ok' | 'non-json' | 'timeout',
     /** 读不到的 zone 的响应：9109 为不存在或无权限（403），1001 为已被删除（400，2026-12 线上实测） */
     missingCode: 9109 as 9109 | 1001,
+    /** 命中的 Cloudflare 请求返回 429（限流，请求未被处理） */
+    throttle: null as ((method: string, path: string) => boolean) | null,
+    /** DoH 应答的 Status（0 为 NOERROR，2 为 SERVFAIL） */
+    dohStatus: 0,
   };
   let seq = 0;
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -73,7 +79,7 @@ function fakeCloudflare() {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
     const method = (init?.method ?? 'GET').toUpperCase();
     if (url.hostname === 'rdap.org') return new Response('not found', { status: 404 });
-    if (url.hostname === 'cloudflare-dns.com') return json({ Status: 0, Answer: [] });
+    if (url.hostname === 'cloudflare-dns.com') return json({ Status: state.dohStatus, Answer: [] });
     if (url.hostname === 'open.feishu.cn') {
       notices.push({ channel: 'feishu', body: String(init?.body ?? '') });
       return json({ code: 0 });
@@ -85,6 +91,7 @@ function fakeCloudflare() {
     expect(url.origin).toBe('https://api.cloudflare.com');
     const path = url.pathname.replace('/client/v4', '');
     calls.push(`${method} ${path}`);
+    if (state.throttle?.(method, path)) return fail(429, 971, 'Please wait and consider throttling your request speed');
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
     if (path === '/zones' && method === 'GET') {
       if (state.blind) return ok([], { result_info: { total_count: 0 } });
@@ -423,7 +430,7 @@ describe('moved 提醒（R15）', () => {
 });
 
 describe('巡检租约与分批（R28）', () => {
-  it('到期条件：pending 按创建时长退避，zone 仍在的 moved 与 error 每 30 分钟，active 与 zone 已删除的 moved 每天', async () => {
+  it('到期条件：pending 按进入等待的时长退避，zone 仍在的 moved、失踪待复核的 moved 与 error 每 30 分钟，active 与已确认 zone 删除的 moved 每天', async () => {
     const cf = fakeCloudflare();
     const f = await fixture();
     const owner = await f.actor('owner');
@@ -431,6 +438,9 @@ describe('巡检租约与分批（R28）', () => {
     const pending = (name: string, created: number, checked: number) => seed(cf, owner.id, f.domain(name), {
       status: 'pending', zoneStatus: 'pending', activatedAt: null, createdAt: ago(created), checkedAt: ago(checked),
     }, { status: 'pending' });
+    const missing = (name: string, missingAt: number | null, checked: number) => seed(cf, owner.id, f.domain(name), {
+      status: 'moved', zoneStatus: 'missing', zoneMissingAt: missingAt === null ? null : ago(missingAt), checkedAt: ago(checked),
+    }, { status: 'moved' });
     const cases = {
       fresh_due: await pending('p1', 30 * MINUTE, 5 * MINUTE),
       fresh_wait: await pending('p2', 30 * MINUTE, 3 * MINUTE),
@@ -438,9 +448,20 @@ describe('巡检租约与分批（R28）', () => {
       day_due: await pending('p4', 5 * 60 * MINUTE, 16 * MINUTE),
       old_wait: await pending('p5', 3 * DAY, 30 * MINUTE),
       old_due: await pending('p6', 3 * DAY, 61 * MINUTE),
+      // 曾生效、40 天前添加，半小时前才回到等待：按进入等待的时间退避（每 4 分钟），不按添加时间（每小时）
+      reentered_due: await seed(cf, owner.id, f.domain('p7'), {
+        status: 'pending', zoneStatus: 'pending', pendingSince: ago(30 * MINUTE), checkedAt: ago(5 * MINUTE),
+      }, { status: 'pending' }),
       moved_due: await seed(cf, owner.id, f.domain('m1'), { status: 'moved', zoneStatus: 'moved', checkedAt: ago(31 * MINUTE) }, { status: 'moved' }),
-      missing_wait: await seed(cf, owner.id, f.domain('m2'), { status: 'moved', zoneStatus: 'missing', checkedAt: ago(31 * MINUTE) }, { status: 'moved' }),
-      missing_due: await seed(cf, owner.id, f.domain('m3'), { status: 'moved', zoneStatus: 'missing', checkedAt: ago(25 * 60 * MINUTE) }, { status: 'moved' }),
+      // 已确认 zone 删除（复核过了）的每天一次
+      missing_wait: await missing('m2', 2 * DAY, 31 * MINUTE),
+      missing_due: await missing('m3', 3 * DAY, 25 * 60 * MINUTE),
+      // 首次发现后还没复核：约 30 分钟后复核，与错误说明一致（不等一天）
+      missing_recheck_due: await missing('m4', 31 * MINUTE, 31 * MINUTE),
+      missing_recheck_wait: await missing('m5', 20 * MINUTE, 20 * MINUTE),
+      // 失踪复核上线前的旧行没有失踪时间：同样每 30 分钟，核对时补上首次发现时间
+      missing_legacy_due: await missing('m6', null, 31 * MINUTE),
+      missing_legacy_wait: await missing('m7', null, 20 * MINUTE),
       error_due: await seed(cf, owner.id, f.domain('e1'), { status: 'error', checkedAt: ago(31 * MINUTE) }),
       error_wait: await seed(cf, owner.id, f.domain('e2'), { status: 'error', checkedAt: ago(29 * MINUTE) }),
       active_wait: await seed(cf, owner.id, f.domain('a1'), { checkedAt: ago(23 * 60 * MINUTE) }),
@@ -731,6 +752,8 @@ describe('修复轮 A19：重新接入占等待生效额度，并按 pendingDays
     const view = await data<HostedDomain>(await call('POST', `/hosted-domains/${row.id}/reconnect`, owner.jwt));
     expect(view.status).toBe('pending');
     expect(Date.parse(view.expiresAt!)).toBeGreaterThan(Date.now() + 6 * DAY);
+    // 重建即进入等待：记下进入等待的时间（到期撤回按它算）
+    expect((await rowOf(row.id)).pendingSince!.getTime()).toBeGreaterThan(Date.now() - MINUTE);
     const zone = cf.byName(domain)!;
 
     // 7 天内照常等待
@@ -740,7 +763,7 @@ describe('修复轮 A19：重新接入占等待生效额度，并按 pendingDays
     // 到期：新 zone 也是 8 天前建的，撤回接入
     const longAgo = new Date(Date.now() - 8 * DAY);
     zone.createdOn = longAgo.toISOString();
-    await db.update(hostedDomains).set({ createdAt: longAgo, checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    await db.update(hostedDomains).set({ createdAt: longAgo, pendingSince: longAgo, checkedAt: null }).where(eq(hostedDomains.id, row.id));
     await syncHostedDomain(runtime, row.id);
     expect(await rowOf(row.id)).toMatchObject({ status: 'moved', zoneStatus: 'missing', syncLeaseUntil: null });
     expect(cf.calls).toContain(`DELETE /zones/${zone.id}`);
@@ -766,7 +789,7 @@ describe("修复轮二 A19'：重新接入到期撤回同样发 moved 事件与�
 
     const longAgo = new Date(Date.now() - 8 * DAY);
     cf.byName(domain)!.createdOn = longAgo.toISOString();
-    await db.update(hostedDomains).set({ createdAt: longAgo, checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    await db.update(hostedDomains).set({ createdAt: longAgo, pendingSince: longAgo, checkedAt: null }).where(eq(hostedDomains.id, row.id));
     await syncHostedDomain(runtime, row.id);
     expect(await rowOf(row.id)).toMatchObject({ status: 'moved', zoneStatus: 'missing' });
     const queued = await db.select().from(webhookDeliveries).where(eq(webhookDeliveries.userId, owner.id)).all();
@@ -779,5 +802,356 @@ describe("修复轮二 A19'：重新接入到期撤回同样发 moved 事件与�
     await syncHostedDomain(runtime, row.id);
     expect(await db.select().from(webhookDeliveries).where(eq(webhookDeliveries.userId, owner.id)).all()).toHaveLength(1);
     expect(cf.notices).toHaveLength(2);
+  });
+});
+
+describe('审计修复：生命周期', () => {
+  const ago = (ms: number) => new Date(Date.now() - ms);
+
+  it('曾生效的域名 zone 回到 pending：按回到等待的时间到期撤回，不按最初的添加时间删 zone', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    cf.ready(f.domain('elsewhere'));
+    const domain = f.domain();
+    // 40 天前添加、30 天前生效，如今 zone 回到 pending
+    const row = await seed(cf, owner.id, domain, {}, { status: 'pending' });
+    const zone = cf.byName(domain)!;
+    await syncHostedDomain(runtime, row.id);
+    const first = await rowOf(row.id);
+    expect(first).toMatchObject({ status: 'pending', zoneStatus: 'pending' });
+    expect(first.pendingSince!.getTime()).toBeGreaterThan(Date.now() - MINUTE);
+
+    // 下一次核对仍在等待期内：zone 保留，expiresAt 从回到等待起算
+    await db.update(hostedDomains).set({ checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    await syncHostedDomain(runtime, row.id);
+    expect(await rowOf(row.id)).toMatchObject({ status: 'pending', zoneStatus: 'pending' });
+    expect(cf.calls).not.toContain(`DELETE /zones/${zone.id}`);
+    const view = await data<HostedDomain>(await call('GET', `/hosted-domains/${row.id}`, owner.jwt));
+    expect(Date.parse(view.expiresAt!)).toBeGreaterThan(Date.now() + 6 * DAY);
+
+    // 旧版本写入的行没有 pendingSince：曾生效的从本次核对起算，也不删
+    await db.update(hostedDomains).set({ pendingSince: null, checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    await syncHostedDomain(runtime, row.id);
+    expect((await rowOf(row.id)).pendingSince!.getTime()).toBeGreaterThan(Date.now() - MINUTE);
+    expect(cf.zones.has(zone.id)).toBe(true);
+
+    // zone 重新生效时清掉等待时间
+    zone.status = 'active';
+    await db.update(hostedDomains).set({ checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    await syncHostedDomain(runtime, row.id);
+    expect(await rowOf(row.id)).toMatchObject({ status: 'active', pendingSince: null });
+
+    // 再次回到等待且满 pendingDays：撤回接入，删除 zone 回到 moved/missing
+    zone.status = 'pending';
+    await db.update(hostedDomains).set({ checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    await syncHostedDomain(runtime, row.id);
+    await db.update(hostedDomains).set({ pendingSince: ago(8 * DAY), checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    await syncHostedDomain(runtime, row.id);
+    const expired = await rowOf(row.id);
+    expect(expired).toMatchObject({ status: 'moved', zoneStatus: 'missing', pendingSince: null });
+    expect(expired.lastError).toContain('进入等待后 7 天内未完成 NS 修改');
+    expect(cf.calls).toContain(`DELETE /zones/${zone.id}`);
+  });
+
+  it('非等待状态残留的旧 pendingSince（旧版本推进到 active 未清）不沿用：zone 回到 pending 从现在起算，不删 zone', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    cf.ready(f.domain('elsewhere'));
+    const domain = f.domain();
+    const row = await seed(cf, owner.id, domain, {}, { status: 'active' });
+    const zone = cf.byName(domain)!;
+    await db.update(hostedDomains).set({ pendingSince: ago(30 * DAY), checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    zone.status = 'pending';
+    await syncHostedDomain(runtime, row.id);
+    const first = await rowOf(row.id);
+    expect(first).toMatchObject({ status: 'pending', zoneStatus: 'pending' });
+    expect(first.pendingSince!.getTime()).toBeGreaterThan(Date.now() - MINUTE);
+    await db.update(hostedDomains).set({ checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    await syncHostedDomain(runtime, row.id);
+    expect(await rowOf(row.id)).toMatchObject({ status: 'pending', zoneStatus: 'pending' });
+    expect(cf.calls).not.toContain(`DELETE /zones/${zone.id}`);
+  });
+
+  it('迁移 0035 回填：从未生效的 pending 按创建时间，曾生效的从迁移时起算，已有值与其他状态不动', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const created = new Date(Math.floor((Date.now() - 20 * DAY) / 1000) * 1000);
+    const insert = async (name: string, patch: Partial<typeof hostedDomains.$inferInsert>) => (await db.insert(hostedDomains)
+      .values({ domain: f.domain(name), userId: owner.id, createdAt: created, ...patch }).returning().get())!;
+    const fresh = await insert('fresh', { status: 'pending' });
+    const reentered = await insert('reentered', { status: 'pending', activatedAt: ago(10 * DAY) });
+    const kept = await insert('kept', { status: 'pending', pendingSince: ago(DAY) });
+    const active = await insert('active', { status: 'active', activatedAt: ago(10 * DAY) });
+    await env.db.prepare((migration0035 as string).split('--> statement-breakpoint').pop()!).run();
+    expect((await rowOf(fresh.id)).pendingSince).toEqual(created);
+    expect((await rowOf(reentered.id)).pendingSince!.getTime()).toBeGreaterThan(Date.now() - MINUTE);
+    expect((await rowOf(kept.id)).pendingSince).toEqual(kept.pendingSince);
+    expect((await rowOf(active.id)).pendingSince).toBeNull();
+    expect(cf.calls).toEqual([]);
+  });
+
+  it('zone 已删除的 moved 旧行：首次发现约 30 分钟后复核（不等一天），复核完成后回到每天一次', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    cf.ready(f.domain('elsewhere'));
+    const row = await seed(cf, owner.id, f.domain(), { status: 'moved', zoneStatus: 'missing', zoneMissingAt: null, checkedAt: ago(31 * MINUTE) },
+      { absent: true });
+    await syncDueHostedDomains(runtime, 50);
+    const first = await rowOf(row.id);
+    expect(first.zoneMissingAt).not.toBeNull();
+    expect(first.lastError).toContain('约 30 分钟后复核');
+
+    await db.update(hostedDomains).set({ zoneMissingAt: ago(31 * MINUTE), checkedAt: ago(31 * MINUTE) }).where(eq(hostedDomains.id, row.id));
+    await syncDueHostedDomains(runtime, 50);
+    expect(await rowOf(row.id)).toMatchObject({ status: 'moved', zoneStatus: 'missing', lastError: 'Cloudflare 中的 zone 已不存在' });
+
+    cf.calls.length = 0;
+    await db.update(hostedDomains).set({ zoneMissingAt: ago(62 * MINUTE), checkedAt: ago(31 * MINUTE) }).where(eq(hostedDomains.id, row.id));
+    expect(await syncDueHostedDomains(runtime, 50)).toBe(0);
+    expect(cf.calls).toEqual([]);
+  });
+
+  it('巡检遇到 Cloudflare 限流立即中止本轮：不发写请求、不推进 checked_at，剩余域名留给下一轮', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const checkedAt = ago(25 * 60 * MINUTE);
+    const rows = [];
+    for (let i = 0; i < 10; i++) rows.push(await seed(cf, owner.id, f.domain(`t${i}`), { checkedAt }));
+    cf.state.throttle = () => true;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const processed = await syncDueHostedDomains(runtime, 50);
+      expect(processed).toBeGreaterThan(0);
+      expect(processed).toBeLessThanOrEqual(4);
+      // 每个开始核对的域名只发了第一次读请求
+      expect(cf.calls).toHaveLength(processed);
+      expect(cf.calls.every((entry) => entry.startsWith('GET /zones/'))).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('限流'));
+    } finally {
+      warn.mockRestore();
+    }
+    for (const row of rows) {
+      expect(await rowOf(row.id)).toMatchObject({ status: 'active', lastError: '', checkedAt, syncLeaseUntil: null });
+    }
+    // 限流解除后下一轮照常核对全部到期域名
+    cf.state.throttle = null;
+    expect(await syncDueHostedDomains(runtime, 50)).toBe(10);
+    expect((await rowOf(rows[0]!.id)).checkedAt!.getTime()).toBeGreaterThan(Date.now() - MINUTE);
+  });
+
+  it('核对中读配置遇到限流：不改走写入补齐，保留原状态与 checked_at', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const checkedAt = ago(25 * 60 * MINUTE);
+    const reads = ['/email/routing', '/email/routing/rules/catch_all', '/dns/status'];
+    for (const [index, suffix] of reads.entries()) {
+      const row = await seed(cf, owner.id, f.domain(`r${index}`), { checkedAt });
+      cf.calls.length = 0;
+      cf.state.throttle = (method, path) => method === 'GET' && path.startsWith(`/zones/${row.zoneId}/`) && path.endsWith(suffix);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await syncDueHostedDomains(runtime, 50);
+      } finally {
+        warn.mockRestore();
+      }
+      expect(cf.calls.some((entry) => entry.endsWith(suffix)), suffix).toBe(true);
+      expect(cf.calls.filter((entry) => !entry.startsWith('GET ')), suffix).toEqual([]);
+      expect(await rowOf(row.id), suffix).toMatchObject({
+        status: 'active', routingStatus: 'ready', catchAllReady: true, sendingStatus: 'ready', lastError: '', checkedAt, syncLeaseUntil: null,
+      });
+      cf.state.throttle = null;
+      await db.delete(hostedDomains).where(eq(hostedDomains.id, row.id));
+    }
+  });
+
+  it('立即检测与重新接入遇到 Cloudflare 限流返回 429，不写回核对结果', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const checkedAt = ago(10 * MINUTE);
+    const pending = await seed(cf, owner.id, f.domain('chk'), { status: 'pending', zoneStatus: 'pending', activatedAt: null, checkedAt },
+      { status: 'pending' });
+    const moved = await seed(cf, owner.id, f.domain('mv'), { status: 'moved', zoneStatus: 'moved', checkedAt }, { status: 'moved' });
+    cf.state.throttle = (method, path) => method === 'GET' && (path === `/zones/${pending.zoneId}` || path === `/zones/${moved.zoneId}`);
+    const busy = { code: 'rate_limited', message: 'Cloudflare 接口繁忙，请稍后再试' };
+    expect(await errorOf(await call('POST', `/hosted-domains/${pending.id}/check`, owner.jwt), 429)).toMatchObject(busy);
+    expect(await errorOf(await call('POST', `/hosted-domains/${moved.id}/reconnect`, owner.jwt), 429)).toMatchObject(busy);
+    expect(await rowOf(pending.id)).toMatchObject({ status: 'pending', lastError: '', checkedAt, syncLeaseUntil: null });
+    expect(await rowOf(moved.id)).toMatchObject({ status: 'moved', checkedAt, syncLeaseUntil: null });
+  });
+
+  it('已在删除中的域名重复删除幂等：不再计全站额度、不立即重试 Cloudflare、不重复记审计', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const admin = await f.actor('admin', 'admin');
+    const row = await seed(cf, owner.id, f.domain(), { status: 'deleting', lastError: '删除 Cloudflare 配置失败：boom', checkedAt: new Date() });
+    const deletes = () => db.select().from(adminAuditLogs)
+      .where(and(eq(adminAuditLogs.action, 'hosted_domain.delete'), eq(adminAuditLogs.target, row.domain))).all();
+    for (const actor of [owner, admin]) await data(await call('DELETE', `/hosted-domains/${row.id}`, actor.jwt));
+    expect(cf.calls).toEqual([]);
+    expect(await siteCalls()).toBe(0);
+    expect(await deletes()).toHaveLength(0);
+    expect(await rowOf(row.id)).toMatchObject({ status: 'deleting', lastError: '删除 Cloudflare 配置失败：boom' });
+  });
+
+  it('删除时撤发信接入遇到 Cloudflare 限流：不再发删除 zone 的请求，保留删除中且不按失败退避，下一轮照常完成', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const checkedAt = ago(10 * MINUTE);
+    const row = await seed(cf, owner.id, f.domain('del429'), { status: 'deleting', checkedAt });
+    const zoneId = row.zoneId!;
+    const sendingPath = `/zones/${zoneId}/email/sending/subdomains/${row.sendingTag}`;
+    cf.state.throttle = (method, path) => method === 'DELETE' && path === sendingPath;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await syncDueHostedDomains(runtime, 50);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('限流'));
+    } finally {
+      warn.mockRestore();
+    }
+    expect(cf.calls).toEqual([`DELETE ${sendingPath}`]);
+    expect(cf.zones.has(zoneId)).toBe(true);
+    expect(await rowOf(row.id)).toMatchObject({ status: 'deleting', lastError: '', checkedAt, syncLeaseUntil: null });
+
+    cf.state.throttle = null;
+    await syncDueHostedDomains(runtime, 50);
+    expect(cf.calls).toContain(`DELETE /zones/${zoneId}`);
+    expect(await db.select().from(hostedDomains).where(eq(hostedDomains.id, row.id)).get()).toBeUndefined();
+  });
+
+  it('恢复暂停：还没建好 zone 的占位行回到 pending（不可收信），超时的占位随即释放；有 zone 的照常核对', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const admin = await f.actor('admin', 'admin');
+    cf.ready(f.domain('elsewhere'));
+    const [fresh] = await db.insert(hostedDomains).values({ domain: f.domain('hold'), userId: owner.id, status: 'suspended' }).returning();
+    expect((await data<HostedDomain>(await call('POST', `/admin/hosted-domains/${fresh!.id}/resume`, admin.jwt))).status).toBe('pending');
+    // 占位还没超时：不调用 Cloudflare，等创建请求回填
+    expect(cf.calls).toEqual([]);
+    expect((await rowOf(fresh!.id)).status).toBe('pending');
+
+    const [stale] = await db.insert(hostedDomains).values({ domain: f.domain('stale'), userId: owner.id, status: 'suspended', createdAt: ago(20 * MINUTE) })
+      .returning();
+    // 超时的占位：恢复后的核对按名称找不到 zone（可见性自检通过），释放占位，读回时已不存在
+    await errorOf(await call('POST', `/admin/hosted-domains/${stale!.id}/resume`, admin.jwt), 404);
+    expect(await db.select().from(hostedDomains).where(eq(hostedDomains.id, stale!.id)).get()).toBeUndefined();
+
+    const withZone = await seed(cf, owner.id, f.domain('zone'), { status: 'suspended' });
+    expect((await data<HostedDomain>(await call('POST', `/admin/hosted-domains/${withZone.id}/resume`, admin.jwt))).status).toBe('active');
+  });
+
+  it('DNSSEC 查询没有结论（DoH SERVFAIL）时沿用上次结果', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const row = await seed(cf, owner.id, f.domain(), {
+      status: 'pending', zoneStatus: 'pending', activatedAt: null, createdAt: ago(2 * 60 * MINUTE), dnssec: true, checkedAt: null,
+    }, { status: 'pending' });
+    cf.state.dohStatus = 2;
+    await expect(hasDnssec(row.domain)).rejects.toThrow('Status 2');
+    await syncHostedDomain(runtime, row.id);
+    expect(await rowOf(row.id)).toMatchObject({ status: 'pending', dnssec: true });
+
+    cf.state.dohStatus = 0;
+    await db.update(hostedDomains).set({ checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    await syncHostedDomain(runtime, row.id);
+    expect((await rowOf(row.id)).dnssec).toBe(false);
+  });
+});
+
+describe('审计修复：规模上限', () => {
+  it('全站列表不分页时返回全部（超过 1000 个不截断），我的域名同样不截断；分页照旧', async () => {
+    fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const admin = await f.actor('admin', 'admin');
+    const total = 1005;
+    await env.db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+      INSERT INTO hosted_domains (domain, user_id, status, zone_id) SELECT ?1 || '-bulk-' || i || '.test', ?2, 'active', 'zone-bulk-' || i FROM n`)
+      .bind(f.prefix, owner.id, total).run();
+    expect(await data<HostedDomain[]>(await call('GET', '/admin/hosted-domains', admin.jwt))).toHaveLength(total);
+    expect(await data<HostedDomain[]>(await call('GET', '/admin/hosted-domains?status=active', admin.jwt))).toHaveLength(total);
+    expect(await data<HostedDomain[]>(await call('GET', '/hosted-domains', owner.jwt))).toHaveLength(total);
+    const page = await data<{ items: HostedDomain[]; nextCursor: string | null }>(await call('GET', '/admin/hosted-domains?limit=100', admin.jwt));
+    expect(page.items).toHaveLength(100);
+    expect(page.nextCursor).not.toBeNull();
+  }, 60_000);
+
+  it('托管额度可以设到 1000 以上，0 仍表示不限', async () => {
+    fakeCloudflare();
+    const f = await fixture();
+    const admin = await f.actor('admin', 'admin');
+    const big = { enabled: true, maxPerUser: 5000, maxPendingPerUser: 500, maxPendingTotal: 20000, pendingDays: 7, autoClaimLimit: 200000 };
+    const saved = await data<{ hosted_domains: typeof big }>(await call('PUT', '/admin/settings', admin.jwt, { hosted_domains: big }));
+    expect(saved.hosted_domains).toEqual(big);
+    const unlimited = { ...big, maxPerUser: 0, autoClaimLimit: 0 };
+    expect((await data<{ hosted_domains: typeof big }>(await call('PUT', '/admin/settings', admin.jwt, { hosted_domains: unlimited }))).hosted_domains)
+      .toEqual(unlimited);
+  });
+});
+
+describe('可见性自检与 NS 复查如实暴露 Cloudflare 限流', () => {
+  const ago = (ms: number) => new Date(Date.now() - ms);
+  const creds = (probe?: string): CloudflareCredentials => ({
+    token: 'test-token', accountId: ACCOUNT, workerName: WORKER, probeZone: probe ? { id: probe } : null,
+  });
+
+  it('可见性自检被限流：getZone / deleteZone 抛出 429（不是结果不确定的 status 0），巡检据此中止本轮', async () => {
+    const cf = fakeCloudflare();
+    const probe = cf.ready('probe-429.example');
+    let lists = 0;
+    // 按名称查找放行，之后的可见性自检（读参照 zone 或列账户）限流
+    cf.state.throttle = (method, path) => method === 'GET' && (path === `/zones/${probe.id}` || (path === '/zones' && ++lists > 1));
+    for (const probeId of [probe.id, undefined]) {
+      lists = 0;
+      const error = await getZone(creds(probeId), 'hz-gone', 'gone.example').catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(CloudflareApiError);
+      expect((error as CloudflareApiError).status).toBe(429);
+      lists = 0;
+      await expect(deleteZone(creds(probeId), 'hz-gone', 'gone.example')).rejects.toMatchObject({ status: 429 });
+    }
+
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const checkedAt = ago(25 * 60 * MINUTE);
+    const row = await seed(cf, owner.id, f.domain('gone'), { checkedAt }, { absent: true });
+    lists = 0;
+    cf.state.throttle = (method, path) => method === 'GET' && path === '/zones' && ++lists > 1;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await syncDueHostedDomains(runtime, 50);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('限流'));
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await rowOf(row.id)).toMatchObject({ status: 'active', lastError: '', checkedAt, syncLeaseUntil: null });
+  });
+
+  it('立即检测与重新接入时 NS 复查被限流：返回 429，不写回核对结果并释放租约', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const checkedAt = ago(10 * MINUTE);
+    // 刚进入等待：不在 pendingDays 到期撤回的范围内
+    const pending = await seed(cf, owner.id, f.domain('ac'), {
+      status: 'pending', zoneStatus: 'pending', activatedAt: null, checkedAt, createdAt: ago(MINUTE), pendingSince: ago(MINUTE),
+    }, { status: 'pending' });
+    const moved = await seed(cf, owner.id, f.domain('acmv'), { status: 'moved', zoneStatus: 'moved', checkedAt }, { status: 'moved' });
+    cf.state.throttle = (method, path) => method === 'PUT' && path.endsWith('/activation_check');
+    const busy = { code: 'rate_limited', message: 'Cloudflare 接口繁忙，请稍后再试' };
+    expect(await errorOf(await call('POST', `/hosted-domains/${pending.id}/check`, owner.jwt), 429)).toMatchObject(busy);
+    expect(await errorOf(await call('POST', `/hosted-domains/${moved.id}/reconnect`, owner.jwt), 429)).toMatchObject(busy);
+    expect(cf.calls.filter((entry) => entry.endsWith('/activation_check'))).toHaveLength(2);
+    expect(await rowOf(pending.id)).toMatchObject({ status: 'pending', lastError: '', checkedAt, syncLeaseUntil: null });
+    expect(await rowOf(moved.id)).toMatchObject({ status: 'moved', checkedAt, syncLeaseUntil: null });
   });
 });

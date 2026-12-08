@@ -1,5 +1,5 @@
 import { DRAFT_ATTACHMENT_TTL_HOURS } from '@hpc-mail/shared';
-import { and, eq, exists, inArray, isNotNull, isNull, lt, notInArray, or, type SQL } from 'drizzle-orm';
+import { and, eq, exists, inArray, isNotNull, lt, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { createDb } from '../db/client.js';
 import {
   apiRateLimits,
@@ -32,8 +32,9 @@ import {
 import { FORWARD_RELAY_SCOPE, FORWARD_RELAY_USER_SCOPE } from './forwarding.js';
 import { processNotificationJobs, cleanupNotificationJobs, repairUnqueuedNotifications } from './notification-jobs.js';
 import { TRANSLATE_CHARS_SCOPE, TRANSLATE_REQUESTS_SCOPE } from './translate.js';
-import { releaseDraftStatements } from './upload.js';
+import { releaseDrafts } from './upload.js';
 import { markStaleOutbound } from './outbound-recovery.js';
+import { reclaimStaleIdempotency } from './idempotency.js';
 import { repairPendingInbound } from './inbound-repair.js';
 import { offloadMailBodies } from './body-offload.js';
 import { dispatchDueDrafts, purgeSentDrafts } from './drafts.js';
@@ -42,7 +43,7 @@ import { cleanupDeliveryRefs } from './delivery-events.js';
 import { syncDeliveryEventSubscriptions } from './event-subscriptions.js';
 import { cleanupExpiredSuppressions } from './suppression.js';
 import { syncDueOnboarding } from './system-domain.js';
-import { SYSTEM_DOMAIN_CF_SCOPE, SYSTEM_DOMAIN_CF_WINDOW_MINUTES } from './zone-catalog.js';
+import { inspectSystemDomains, SYSTEM_DOMAIN_CF_SCOPE, SYSTEM_DOMAIN_CF_WINDOW_MINUTES } from './zone-catalog.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NINETY_DAYS_MS = 90 * DAY_MS;
@@ -109,9 +110,14 @@ async function runRetention(env: Env): Promise<number> {
   return deleted;
 }
 
+/** 草稿附件已不被需要：没有服务端草稿引用，或引用它的草稿已删除、已发送（发送成功后回收失败、中断后判为已发送） */
+const DRAFT_ATTACHMENT_UNHELD_SQL = `(draft_id IS NULL OR NOT EXISTS
+  (SELECT 1 FROM drafts WHERE drafts.id = draft_attachments.draft_id AND drafts.status <> 'sent'))`;
+
 /**
- * 草稿附件孤儿清理：上传后未发送、超过 TTL 的草稿删行。未完成的分片上传直接 abort；已完成的对象
- * 可能已被发出（含全部失败而保留）的邮件附件直接引用，改为登记清理台账，由 processStorageCleanup 按引用判断。
+ * 草稿附件孤儿清理：上传后未发送、超过 TTL 且已不被草稿需要的附件删行（释放每人的待发送附件额度）。
+ * 未完成的分片上传直接 abort；已完成的对象可能已被发出（含全部失败而保留）的邮件附件直接引用，
+ * 改为登记清理台账，由 processStorageCleanup 按引用判断。删行时复核条件：读取之后被草稿引用的不删。
  */
 export async function runDraftAttachmentCleanup(env: Env): Promise<number> {
   const db = createDb(env);
@@ -125,7 +131,7 @@ export async function runDraftAttachmentCleanup(env: Env): Promise<number> {
     })
     .from(draftAttachments)
     // 服务端草稿引用中的附件随草稿保留（定时发送最长 30 天），草稿删除或发送时才释放
-    .where(and(lt(draftAttachments.createdAt, cutoff), isNull(draftAttachments.draftId)))
+    .where(and(lt(draftAttachments.createdAt, cutoff), sql.raw(DRAFT_ATTACHMENT_UNHELD_SQL)))
     .limit(RETENTION_BATCH)
     .all();
   if (stale.length === 0) return 0;
@@ -147,7 +153,7 @@ export async function runDraftAttachmentCleanup(env: Env): Promise<number> {
     await db.delete(draftAttachments).where(inArray(draftAttachments.id, batch));
   }
   for (const batch of chunk(released)) {
-    await env.db.batch(releaseDraftStatements(env, batch));
+    await env.db.batch(releaseDrafts(env, `id IN (${batch.map(() => '?').join(', ')}) AND ${DRAFT_ATTACHMENT_UNHELD_SQL}`, batch));
   }
   const cleaned = aborted.length + released.length;
   console.log(`草稿附件清理：删除 ${cleaned} 个过期草稿`);
@@ -221,6 +227,8 @@ async function runRegular(env: Env, report: StepReport[]): Promise<void> {
   });
   // 投递中断（Worker 被回收、结果回填失败）超过 1 小时仍 pending 的外发标为 unknown，幂等重放才有终态
   await step(report, 'outbound.stale', () => markStaleOutbound(env));
+  // 绑定发件行之前就中断的幂等占位（一定没有外发）超过 15 分钟转 failed，同 Key 重试可以收回
+  await step(report, 'idempotency.reclaim', () => reclaimStaleIdempotency(env));
   await step(report, 'claude_facts.harvest', () => harvestRecentClaudeFacts(env, Date.now() - CLAUDE_FACTS_WINDOW_MS));
   // Anthropic 收据：先采最近 1 小时的新收据，再按 id 游标回填历史（追上后跟随新行，兜住定时任务中断的时段）
   await step(report, 'claude_receipts.harvest', () => harvestRecentClaudeReceipts(env));
@@ -244,6 +252,8 @@ async function runMaintenance(env: Env, report: StepReport[]): Promise<void> {
   await step(report, 'notification.cleanup', () => cleanupNotificationJobs(env));
   // 每日核对 Cloudflare 上的投递回执订阅（被删除的重建），并清理过期的回执对应关系与抑制条目
   await step(report, 'delivery_events.verify', () => syncDeliveryEventSubscriptions(env, { verify: true }));
+  // 只读巡检系统域名在 Cloudflare 上的收发配置，漂移记 system_domain.drift 日志，不修改配置
+  await step(report, 'system_domains.inspect', () => inspectSystemDomains(env));
   await step(report, 'delivery_events.cleanup', async () => await cleanupDeliveryRefs(env) + await cleanupExpiredSuppressions(env));
   await step(report, 'webhooks.cleanup', () => cleanupWebhookDeliveries(env));
   const db = createDb(env);
@@ -299,8 +309,9 @@ async function runMaintenance(env: Env, report: StepReport[]): Promise<void> {
   // 计数器：外发/转发/翻译配额按天、各类限流按分钟窗口，按窗口单位分组回收过期行；新增计数 scope 要加进对应分组。
   // auth-user/auth-global/api-user/api-global 已由 Rate Limiting binding 计数，只剩升级前写入的旧行待回收
   await step(report, 'counters', async () => {
+    // fwd 是旧版转发计数（已拆成 fwd-domain/fwd-target），只剩历史行待回收
     await purgeCounters(env, [
-      OUTBOUND_QUOTA_SCOPE, 'fwd-domain', 'fwd-target', FORWARD_RELAY_SCOPE, FORWARD_RELAY_USER_SCOPE, 'ai-extract', TRANSLATE_CHARS_SCOPE,
+      OUTBOUND_QUOTA_SCOPE, 'fwd', 'fwd-domain', 'fwd-target', FORWARD_RELAY_SCOPE, FORWARD_RELAY_USER_SCOPE, 'ai-extract', TRANSLATE_CHARS_SCOPE,
       FORWARD_CONFIRM_SCOPE,
     ], dayWindow(new Date(Date.now() - 3 * DAY_MS)));
     await purgeCounters(env, [

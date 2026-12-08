@@ -11,6 +11,7 @@ import {
   type SendFrom,
 } from '@hpc-mail/shared';
 import { chunk } from '../lib/d1.js';
+import { cleanHeaderPhrase } from '../lib/email-address.js';
 import { AppError } from '../lib/errors.js';
 import { escapeHtml, htmlToText } from '../lib/text.js';
 import type { Env } from '../types.js';
@@ -198,7 +199,10 @@ export async function composeReply(
   const recipients = source.recipients ?? { to: [], cc: [], bcc: [] };
   const inbound = source.direction === 'inbound';
   const primary: MailAddress[] = inbound
-    ? (source.replyTo.length ? source.replyTo.map((address) => ({ address, name: '' })) : [{ address: source.fromAddress, name: source.fromName }])
+    ? (source.replyTo.length ? source.replyTo.map((address) => ({ address, name: '' }))
+      // 原信显示名由外部发件方决定，历史邮件入库时没有清洗：带 CR/LF 的名字过不了发信的头部检查，
+      // 调用方又改不了回复的收件人显示名，对这封信的回复就会稳定 400
+      : [{ address: source.fromAddress, name: cleanHeaderPhrase(source.fromName) }])
     : recipients.to.map((address) => ({ address, name: '' }));
   const others = req.replyAll ? (inbound ? [...recipients.to, ...recipients.cc] : recipients.cc) : [];
   // 认领情况与完整正文（只在引用原文时读 R2）同时取

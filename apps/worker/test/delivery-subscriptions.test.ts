@@ -2,7 +2,9 @@ import { env } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDb } from '../src/db/client.js';
 import { emailEventSubscriptions, hostedDomains, users } from '../src/db/schema.js';
-import { syncDeliveryEventSubscriptions, subscribeHostedDomainEvents, SUBSCRIBED_EVENTS } from '../src/services/event-subscriptions.js';
+import {
+  syncDeliveryEventSubscriptions, subscribeHostedDomainEvents, SUBSCRIBED_EVENTS, VERIFY_LIMIT,
+} from '../src/services/event-subscriptions.js';
 import { syncHostedDomain } from '../src/services/hosted-domain.js';
 import { runScheduled } from '../src/services/scheduled.js';
 import { updateSettings } from '../src/services/setting.js';
@@ -15,12 +17,27 @@ const runtime: Env = { ...env, cf_api_token: 'events-token', cf_account_id: ACCO
 
 interface FakeSubscription { id: string; name: string; source: { type: string; zone_id: string; domain: string }; events: string[]; destination: { type: string; queue_id: string } }
 
-/** 假 Cloudflare：Queues 与事件订阅接口，按名称查 zone，以及托管域名核对用到的少数只读接口 */
-function fakeCloudflare(opts: { queue?: boolean; zones?: Record<string, string>; createStatus?: number; subscriptions?: FakeSubscription[] } = {}) {
+/**
+ * 假 Cloudflare：Queues 与事件订阅接口（按 page / per_page 分页），按名称查 zone，以及托管域名核对用到的少数只读接口。
+ * failPage：订阅列表的这一页返回 502；listBarrier：订阅列表的请求先攒够这么多个（最多等 500ms）再一起返回，
+ * 两个同步者同时读列表时都读到「没有订阅」，确定性地制造并发交错
+ */
+function fakeCloudflare(opts: {
+  queue?: boolean; zones?: Record<string, string>; createStatus?: number; subscriptions?: FakeSubscription[];
+  failPage?: number; listBarrier?: number;
+} = {}) {
   const calls: string[] = [];
   const created: Record<string, unknown>[] = [];
+  const listedPages: number[] = [];
   const subscriptions = [...(opts.subscriptions ?? [])];
   let sequence = 0;
+  let waiting: (() => void)[] = [];
+  const barrier = () => new Promise<void>((resolve) => {
+    waiting.push(resolve);
+    const release = () => { const ready = waiting; waiting = []; for (const go of ready) go(); };
+    if (waiting.length >= (opts.listBarrier ?? 1)) release();
+    else setTimeout(release, 500);
+  });
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   const ok = (result: unknown, extra: Record<string, unknown> = {}) => json({ success: true, errors: [], result, ...extra });
   const fail = (status: number, code: number, message: string) => json({ success: false, errors: [{ code, message }], result: null }, status);
@@ -35,7 +52,14 @@ function fakeCloudflare(opts: { queue?: boolean; zones?: Record<string, string>;
     }
     if (path === `/accounts/${ACCOUNT}/event_subscriptions/subscriptions` && method === 'GET') {
       expect(url.searchParams.get('queue_id')).toBe('queue-1');
-      return ok(subscriptions, { result_info: { page: 1, total_pages: 1 } });
+      const perPage = Number(url.searchParams.get('per_page') ?? 20);
+      const page = Number(url.searchParams.get('page') ?? 1);
+      if (opts.listBarrier) await barrier();
+      listedPages.push(page);
+      if (page === opts.failPage) return fail(502, 0, 'bad gateway');
+      const slice = subscriptions.slice((page - 1) * perPage, page * perPage);
+      return ok(slice, { result_info: { page, per_page: perPage, count: slice.length, total_count: subscriptions.length,
+        total_pages: Math.max(1, Math.ceil(subscriptions.length / perPage)) } });
     }
     if (path === `/accounts/${ACCOUNT}/event_subscriptions/subscriptions` && method === 'POST') {
       if (opts.createStatus) return fail(opts.createStatus, 10000, 'Authentication error');
@@ -58,12 +82,13 @@ function fakeCloudflare(opts: { queue?: boolean; zones?: Record<string, string>;
     return fail(400, 9999, `unexpected ${method} ${path}`);
   });
   vi.stubGlobal('fetch', fetchMock);
-  return { calls, created, subscriptions, fetchMock };
+  return { calls, created, subscriptions, listedPages, fetchMock };
 }
 
 async function reset(domains: string[], enabled = true) {
   await db.delete(emailEventSubscriptions);
   await db.delete(hostedDomains);
+  await env.db.prepare(`DELETE FROM settings WHERE key = 'delivery_events_sync'`).run();
   await updateSettings(env, {
     domains: { list: domains.map((domain) => ({ domain, public: true, perUserLimit: 0 })) },
     delivery_events: { enabled },
@@ -196,5 +221,134 @@ describe('投递回执订阅维护', () => {
     await runScheduled(runtime, true);
     expect(await env.db.prepare("SELECT COUNT(*) AS n FROM email_delivery_refs WHERE recipient = 'old@y.test'").first()).toEqual({ n: 0 });
     expect(await env.db.prepare("SELECT COUNT(*) AS n FROM email_suppressions WHERE address = 'cron-expired@y.test'").first()).toEqual({ n: 0 });
+  });
+});
+
+const creds = { token: 'events-token', accountId: ACCOUNT, workerName: 'hpc-cloud-mail' };
+const sub = (domain: string, id: string): FakeSubscription => ({
+  id, name: `hpc-mail-${domain}`, events: [], destination: { type: 'queues.queue', queue_id: 'queue-1' },
+  source: { type: 'email.sending', zone_id: `zone-${domain}`, domain },
+});
+const createdDomains = (cf: { created: Record<string, unknown>[] }) => cf.created.map((item) => (item.source as { domain: string }).domain);
+const listRuns = (cf: { calls: string[] }) => cf.calls.filter((call) => call === `GET /accounts/${ACCOUNT}/queues`).length;
+
+/** 已开通发信的托管域名（逐行插入，避开单条语句 100 个绑定参数） */
+async function hostedTargets(prefix: string, count: number): Promise<string[]> {
+  const owner = (await db.insert(users).values({ username: `${prefix}-owner-${Date.now()}`, passwordHash: 'x' }).returning().get())!;
+  const domains = Array.from({ length: count }, (_, i) => `${prefix}-${String(i).padStart(3, '0')}.test`);
+  await env.db.batch(domains.map((domain) => env.db.prepare(`INSERT INTO hosted_domains (domain, user_id, status, zone_id, sending_status)
+    VALUES (?, ?, 'active', ?, 'ready')`).bind(domain, owner.id, `zone-${domain}`)));
+  return domains;
+}
+
+describe('订阅列表不设上限与每轮上限', () => {
+  it('订阅超过 1000 条时全量翻页：排在后面的域名找到已有订阅，不重复创建', async () => {
+    await reset(['late-1050.test']);
+    const subscriptions = Array.from({ length: 1100 }, (_, i) => sub(`bulk-${i}.test`, `bulk-${i}`));
+    subscriptions[1050] = sub('late-1050.test', 'late-sub');
+    const cf = fakeCloudflare({ subscriptions });
+    expect(await syncDeliveryEventSubscriptions(runtime, { verify: true })).toBe(1);
+    expect(cf.created).toEqual([]);
+    expect(await rows()).toMatchObject([{ domain: 'late-1050.test', subscriptionId: 'late-sub', status: 'active' }]);
+    expect([...cf.listedPages].sort((a, b) => a - b)).toEqual(Array.from({ length: 22 }, (_, i) => i + 1));
+  });
+
+  it('订阅列表有一页没取到：不据此判定没有订阅，不新建也不写记录，下一轮取全后沿用', async () => {
+    await reset(['partial-110.test']);
+    const subscriptions = Array.from({ length: 120 }, (_, i) => sub(`many-${i}.test`, `many-${i}`));
+    subscriptions[110] = sub('partial-110.test', 'partial-sub');
+    const cf = fakeCloudflare({ subscriptions, failPage: 3 });
+    expect(await syncDeliveryEventSubscriptions(runtime)).toBe(0);
+    expect(cf.created).toEqual([]);
+    expect(await rows()).toEqual([]);
+    fakeCloudflare({ subscriptions });
+    expect(await syncDeliveryEventSubscriptions(runtime)).toBe(1);
+    expect(await rows()).toMatchObject([{ domain: 'partial-110.test', subscriptionId: 'partial-sub', status: 'active' }]);
+  });
+
+  it(`每日核对每轮最多处理 ${VERIFY_LIMIT} 个，没有记录的留给常规轮次；Cloudflare 上已删除而超出上限的转为 error 交给常规轮次`, async () => {
+    await reset([]);
+    const domains = await hostedTargets('cap', VERIFY_LIMIT + 10);
+    const cf = fakeCloudflare();
+    expect(await syncDeliveryEventSubscriptions(runtime, { verify: true })).toBe(VERIFY_LIMIT);
+    expect(cf.created).toHaveLength(VERIFY_LIMIT);
+    expect(await rows()).toHaveLength(VERIFY_LIMIT);
+    expect(await syncDeliveryEventSubscriptions(runtime)).toBe(5);
+    expect(await rows()).toHaveLength(VERIFY_LIMIT + 5);
+
+    // Cloudflare 上的订阅全被删掉：本轮重建 50 个，其余已生效的记录转为 error（checked_at 为空，常规轮次立即接手）
+    cf.subscriptions.splice(0, cf.subscriptions.length);
+    cf.created.length = 0;
+    expect(await syncDeliveryEventSubscriptions(runtime, { verify: true })).toBe(VERIFY_LIMIT);
+    const after = await rows();
+    const errors = after.filter((row) => row.status === 'error');
+    expect(errors).toHaveLength(5);
+    expect(errors.every((row) => row.checkedAt === null && row.lastError.includes('已不存在'))).toBe(true);
+    expect(after).toHaveLength(VERIFY_LIMIT + 5);
+    // 常规轮次：5 个 error + 5 个没有记录的，每轮 5 个
+    expect(await syncDeliveryEventSubscriptions(runtime)).toBe(5);
+    expect(await syncDeliveryEventSubscriptions(runtime)).toBe(5);
+    expect(new Set(cf.subscriptions.map((item) => item.source.domain))).toEqual(new Set(domains));
+    expect((await rows()).every((row) => row.status === 'active')).toBe(true);
+  });
+});
+
+describe('同一时刻只有一个同步者', () => {
+  it('16:00 常规轮次与每日核对同时进入：每个域名只建一个订阅，核对等到租约后沿用', async () => {
+    await reset(['race-a.test', 'race-b.test']);
+    const cf = fakeCloudflare({ zones: { 'race-a.test': 'zone-a', 'race-b.test': 'zone-b' }, listBarrier: 2 });
+    await Promise.all([
+      syncDeliveryEventSubscriptions(runtime),
+      syncDeliveryEventSubscriptions(runtime, { verify: true, leaseWaitMs: 10_000 }),
+    ]);
+    expect(createdDomains(cf).sort()).toEqual(['race-a.test', 'race-b.test']);
+    expect((await rows()).map((row) => [row.domain, row.status])).toEqual([['race-a.test', 'active'], ['race-b.test', 'active']]);
+    // 两边都释放了租约
+    const lease = await env.db.prepare(`SELECT json_extract(value, '$.until') AS until FROM settings WHERE key = 'delivery_events_sync'`)
+      .first<{ until: number }>();
+    expect(lease!.until).toBe(0);
+  });
+
+  it('托管域名开通时订阅与每日核对并发：同一个域名不重复创建', async () => {
+    await reset([]);
+    const [domain] = await hostedTargets('race-hosted', 1);
+    const cf = fakeCloudflare({ listBarrier: 2 });
+    await Promise.all([
+      syncDeliveryEventSubscriptions(runtime, { verify: true, leaseWaitMs: 10_000 }),
+      subscribeHostedDomainEvents(runtime, creds, domain!, `zone-${domain}`),
+    ]);
+    expect(createdDomains(cf)).toEqual([domain]);
+  });
+
+  it('租约被占用：常规轮次与开通流程跳过（不调用 Cloudflare），每日核对等到超时后跳过；占用者失效后恢复', async () => {
+    await reset(['busy.test']);
+    const cf = fakeCloudflare({ zones: { 'busy.test': 'zone-busy' } });
+    await env.db.prepare(`INSERT INTO settings (key, value) VALUES ('delivery_events_sync', json_object('token', 'other', 'until', ?, 'gen', 7))`)
+      .bind(Date.now() + 600_000).run();
+    expect(await syncDeliveryEventSubscriptions(runtime)).toBe(0);
+    await subscribeHostedDomainEvents(runtime, creds, 'busy-hosted.test', 'zone-bh');
+    const started = Date.now();
+    expect(await syncDeliveryEventSubscriptions(runtime, { verify: true, leaseWaitMs: 1500 })).toBe(0);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(900);
+    expect(cf.calls).toEqual([]);
+    expect(await rows()).toEqual([]);
+    // 占用者异常退出：租约到期后照常同步
+    await env.db.prepare(`UPDATE settings SET value = json_set(value, '$.until', ?) WHERE key = 'delivery_events_sync'`).bind(Date.now() - 1).run();
+    expect(await syncDeliveryEventSubscriptions(runtime)).toBe(1);
+    expect(createdDomains(cf)).toEqual(['busy.test']);
+  });
+
+  it('同一轮里逐个开通的托管域名复用一次拉到的订阅列表', async () => {
+    await reset([]);
+    const domains = await hostedTargets('reuse', 3);
+    const cf = fakeCloudflare({ subscriptions: [sub('other.test', 'other-sub')] });
+    for (const domain of domains) await subscribeHostedDomainEvents(runtime, creds, domain, `zone-${domain}`);
+    expect(createdDomains(cf)).toEqual(domains);
+    expect(listRuns(cf)).toBe(1);
+    expect(cf.listedPages).toEqual([1]);
+    // 其他执行者持有过租约之后不再复用（它可能新建了订阅）
+    await env.db.prepare(`UPDATE settings SET value = json_set(value, '$.gen', json_extract(value, '$.gen') + 1) WHERE key = 'delivery_events_sync'`).run();
+    await subscribeHostedDomainEvents(runtime, creds, 'reuse-late.test', 'zone-reuse-late');
+    expect(listRuns(cf)).toBe(2);
   });
 });

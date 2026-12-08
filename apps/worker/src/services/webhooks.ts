@@ -18,6 +18,7 @@ import {
 } from '@hpc-mail/shared';
 import { runLimited } from '../lib/concurrency.js';
 import { bytesToHex } from '../lib/crypto.js';
+import { deleteInBatches } from '../lib/d1.js';
 import { getEmailDomain, normalizeEmail } from '../lib/email-address.js';
 import { AppError } from '../lib/errors.js';
 import { decodeCursor, toPage } from '../lib/pagination.js';
@@ -46,12 +47,17 @@ export interface UserEvent {
 
 /** 第 n 次尝试失败后到下一次尝试的间隔：首次 + 7 次重试共 8 次，跨度约一天半 */
 const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 5 * 3_600_000, 10 * 3_600_000, 10 * 3_600_000];
-/** processing 超过这么久仍未写回结果（Worker 被回收）：放回 pending 重试。接收端按 webhook-id 去重 */
+/**
+ * processing 超过这么久仍未写回结果（Worker 被回收）：放回 pending 重试，接收端按 webhook-id 去重；
+ * 已用满 WEBHOOK_MAX_ATTEMPTS 次（含手动重试的那一次）的直接记为失败，不再无限放回
+ */
 const PROCESSING_LEASE_MS = 2 * 60_000;
 const SOURCE_GONE = '源邮件已永久删除，不再投递';
 const ENDPOINT_GONE = '端点已停用或删除，不再投递';
 const OWNER_DISABLED = '端点所属用户已停用，不再投递';
 const ENDPOINT_CHANGED = '端点地址或订阅已修改，之前的投递不再发送';
+const PAYLOAD_FAILED = '投递内容生成失败（读取邮件或正文出错）';
+const LEASE_EXPIRED = '投递处理超时，结果未确认';
 const USER_AGENT = 'HPC-Mail-Webhooks/1.0';
 
 interface EndpointRow {
@@ -505,8 +511,9 @@ export async function processWebhookDeliveries(env: Env, options: { ids?: number
   const ids = options.ids?.slice(0, 90);
   if (ids && !ids.length) return result;
   const [, due] = await env.db.batch([
-    env.db.prepare(`UPDATE webhook_deliveries SET status = 'pending', next_attempt_at = ?, updated_at = ?
-      WHERE status = 'processing' AND updated_at < ?`).bind(now, now, now - PROCESSING_LEASE_MS),
+    env.db.prepare(`UPDATE webhook_deliveries SET status = CASE WHEN attempts >= ?1 THEN 'failed' ELSE 'pending' END,
+        last_error = CASE WHEN attempts >= ?1 THEN ?2 ELSE last_error END, next_attempt_at = ?3, updated_at = ?3
+      WHERE status = 'processing' AND updated_at < ?4`).bind(WEBHOOK_MAX_ATTEMPTS, LEASE_EXPIRED, now, now - PROCESSING_LEASE_MS),
     env.db.prepare(`SELECT id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= ?
       ${ids ? 'AND id IN (SELECT value FROM json_each(?))' : ''} ORDER BY next_attempt_at, id LIMIT ?`)
       .bind(now, ...(ids ? [JSON.stringify(ids)] : []), limit),
@@ -553,11 +560,22 @@ async function deliverOne(env: Env, id: number): Promise<'succeeded' | 'failed' 
     await finish('failed', { error: OWNER_DISABLED }).run();
     return 'failed';
   }
+  const final = claimed.attempts >= WEBHOOK_MAX_ATTEMPTS;
+  const retryAt = (from: number) => from + (RETRY_DELAYS_MS[claimed.attempts - 1] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1]!);
   let payload = claimed.payload;
   if (!payload) {
-    const data = claimed.event_type === 'mail.received'
-      ? await mailReceivedData(env, Number(claimed.event_key.split(':')[1]), Boolean(endpoint.include_body))
-      : null;
+    let data: Record<string, unknown> | null;
+    try {
+      data = claimed.event_type === 'mail.received'
+        ? await mailReceivedData(env, Number(claimed.event_key.split(':')[1]), Boolean(endpoint.include_body))
+        : null;
+    } catch (error) {
+      // 读邮件或正文出错（R2 暂时不可用、行数据损坏）：同样计入尝试次数、按退避重试，用尽后失败。
+      // 抛出去会留在 processing，租约回收后又从头再来，永远到不了终态。这不是端点的问题，不计入端点连续失败
+      console.error('Webhook 投递内容生成失败:', id, error instanceof Error ? error.message : error);
+      await finish(final ? 'failed' : 'pending', { error: PAYLOAD_FAILED, next: retryAt(Date.now()) }).run();
+      return final ? 'failed' : 'deferred';
+    }
     if (!data) {
       await finish('failed', { error: SOURCE_GONE, payload: '' }).run();
       return 'failed';
@@ -577,11 +595,10 @@ async function deliverOne(env: Env, id: number): Promise<'succeeded' | 'failed' 
     const message = error instanceof AppError ? error.message : '请求失败';
     const httpStatus = error instanceof NotificationDeliveryError ? error.httpStatus : null;
     const done = Date.now();
-    const final = claimed.attempts >= WEBHOOK_MAX_ATTEMPTS;
     // 自动重试用尽（第 WEBHOOK_MAX_ATTEMPTS 次）也失败、且这条投递创建以来端点一次都没成功过：连续失败，自动停用。
     // 手动重试（attempts 超过上限）失败不再停用，用户刚重新启用的端点不会被一次重试又关掉
     const exhausted = claimed.attempts === WEBHOOK_MAX_ATTEMPTS;
-    const next = done + (RETRY_DELAYS_MS[claimed.attempts - 1] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1]!);
+    const next = retryAt(done);
     const reason = `连续投递失败，已自动停用（最近一次：${message}）`.slice(0, 300);
     const [, disabled] = await env.db.batch([
       finish(final ? 'failed' : 'pending', { error: message, httpStatus, next, payload }),
@@ -618,9 +635,12 @@ async function notifyEndpointDisabled(env: Env, endpoint: EndpointRow, lastError
   }
 }
 
-/** 定时清理：终态投递保留 30 天 */
+/** 每日清理每批删除的条数 */
+const CLEANUP_BATCH = 1000;
+
+/** 定时清理：终态投递保留 30 天；一批删满就接着删下一批，直到清完或用完时长（终态与期限在删除语句里判断） */
 export async function cleanupWebhookDeliveries(env: Env, retentionDays = 30): Promise<number> {
-  const result = await env.db.prepare(`DELETE FROM webhook_deliveries WHERE id IN (SELECT id FROM webhook_deliveries
-    WHERE status IN ('succeeded', 'failed') AND created_at < ? LIMIT 1000)`).bind(Date.now() - retentionDays * 86_400_000).run();
-  return result.meta.changes ?? 0;
+  const before = Date.now() - retentionDays * 86_400_000;
+  return deleteInBatches(async () => (await env.db.prepare(`DELETE FROM webhook_deliveries WHERE id IN (SELECT id FROM webhook_deliveries
+    WHERE status IN ('succeeded', 'failed') AND created_at < ? LIMIT ?)`).bind(before, CLEANUP_BATCH).run()).meta.changes ?? 0, CLEANUP_BATCH);
 }

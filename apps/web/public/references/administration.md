@@ -66,7 +66,7 @@ jq -n --argjson userId "$HPC_TARGET_USER_ID" --argjson ownerId "$HPC_CURRENT_OWN
 
 返回 `data:{mailbox,previousUserId,transferred,revokedShares}`。保留邮箱 ID、地址、显示名、原创建时间及全部历史收发邮件、回收站和附件；新主人取得完整邮箱权限，原主人失去普通所属权限。**旧共享全部撤销**，过户后不自动恢复；新收到的邮件使用新主人的个人通知/转发配置。以前收件的通知快照和任务保持原归属，不重新推送历史邮件。
 
-所有权变更、共享撤销和 `mailbox.transfer` 管理审计在同一事务内提交。主人已改变时返回 409 `conflict`，需重新读取并确认新状态，不能自动改 expectedOwnerId 强行覆盖。超时后的相同请求若目标已经是主人，返回 `transferred:false,revokedShares:0`，不重复记审计，也不清除新主人后来建立的共享。不存在邮箱/用户返回 404；禁用用户返回 400，不能把过户成功解读为替目标启用账号或修改密码。
+所有权变更、共享撤销和 `mailbox.transfer` 管理审计在同一事务内提交。主人已改变时返回 409 `conflict`，需重新读取并确认新状态，不能自动改 expectedOwnerId 强行覆盖。超时后的相同请求若目标已经是主人，返回 `transferred:false,revokedShares:0`，不重复记审计，也不清除新主人后来建立的共享。不存在邮箱/用户返回 404；禁用用户与系统保留用户（部署冒烟账号 `ci-smoke`）返回 400，不能把过户成功解读为替目标启用账号或修改密码。
 
 删除用户 **不删邮件**，邮箱变为未认领、历史可能由下一位 owner 继承。用户要求账户及邮件一起删除时，先核对并按授权清理该用户各邮箱历史（释放时 `deleteHistory=1`），再删账户；不能把单个 deleteUser 的成功报告成历史已全部消除。外发大附件独立保留链接的边界见附件参考。
 
@@ -96,7 +96,7 @@ hpc '/messages' --get --data-urlencode 'scope=unclaimed' --data-urlencode 'direc
 
 除 claim 外返回 `{results,done,unchanged,failed}`，results 与 items 同序，每项 `{address,status,mailboxId,ownerId,error}`，另按操作带 `deletedMessages`、`revokedShares`（释放与过户撤销的共享数，取消共享移除的人数）或 `addedShares`。status 为 `done`、`unchanged`（已归目标用户，或成员都已在/都不在名单里）或 `failed`；failed 时 `error:{code,message}`：`not_found` 邮箱不存在，`conflict` 当前所有者与 expectedOwnerId 不符，`forbidden`/`validation_failed` 不符合目标用户的权限或名单已满。
 
-**事务语义是逐项结果**：读取后逐项校验，失败项不影响其他项；其余项在同一个事务里一起提交，提交时复核读取时的所有者、目标用户与被分享人状态、额度，有任何变化则**整批不做**并返回 409 `conflict`，重新执行即可。超时后重试同一请求时，上次已完成的项会报 `unchanged`（过户、共享、取消共享）或 `not_found`（释放）。认领例外，沿用批量认领语义：按顺序认领，被占用的跳过，首个业务错误停止，之前认领的保留。整批错误：400 参数、被分享人不存在或已禁用、目标用户已禁用；404 目标用户不存在；409 提交前状态已变。
+**事务语义是逐项结果**：读取后逐项校验，失败项不影响其他项；其余项在同一个事务里一起提交，提交时复核读取时的所有者、目标用户与被分享人状态、额度，有任何变化则**整批不做**并返回 409 `conflict`，重新执行即可。超时后重试同一请求时，上次已完成的项会报 `unchanged`（过户、共享、取消共享）或 `not_found`（释放）。认领例外，沿用批量认领语义：按顺序认领，被占用的跳过，首个业务错误停止，之前认领的保留。整批错误：400 参数、被分享人不存在或已禁用、目标用户已禁用或是系统保留用户（认领与过户都不能以它为目标）；404 目标用户不存在；409 提交前状态已变。
 
 ```bash
 # 释放并删除历史，只处理仍归 $HPC_OWNER_ID 的地址
@@ -143,7 +143,7 @@ jq -n --argjson owner "$HPC_OWNER_ID" \
 Claude 状态的口径：
 
 - `paid`、`suspended` 与收据只认 Anthropic 官方发件域（`email.claude.com`、`mail.anthropic.com`、`research.anthropic.com`、`anthropic-safeguards.intercom-mail.com`）、DKIM 对齐且收件地址在 To 头里的来信。主题以 `Your account has been suspended` 开头记封号，以 `Your receipt from Anthropic` 开头或含 `subscription is confirmed` 记付费；有收据的地址也算付费，后缀汇总的 `paid` 与地址视图同一口径（事实表标了付费或有收据）。2026-11-17T16:00Z 之前收到、没有认证结果的历史收据按发件域与主题计入。两个标志只会由否变是。
-- `receipts` 按收到时间升序，每张 `{messageId,receivedAt,subject,amountCents,currency,tier,cardLast4}`：金额以分计，`cardLast4` 是扣款卡尾号，解析不到的字段为 null；原邮件永久删除后 `messageId` 为 null，收据保留。顶层 `tier` 取最近一张能识别金额的收据：$100 为 `5x`，$200 为 `20x`，其他金额为 null。
+- `receipts` 按收到时间升序，每张 `{messageId,receivedAt,subject,amountCents,currency,tier,cardLast4}`：金额以分计，`cardLast4` 是扣款卡尾号，解析不到的字段为 null；原邮件永久删除后 `messageId` 为 null，收据保留。顶层 `tier` 取最近一张能识别金额的收据：只按美元收据推断，$100 为 `5x`，$200 为 `20x`，其他金额或非美元币种为 null。
 - `anthropicMails`、`lastAnthropicMailAt` 统计发件域为 `anthropic.com`、`claude.com` 及其子域的来信（含回收站，不含已永久删除的），`anthropicMails > 0` 即收到过 Anthropic 来信（注册、登录链接等）；`loginLinkMails` 是其中登录链接邮件（主题以 `Secure link to log in to Claude` 或 `Your secure link to Claude` 开头）的数量。
 - 账号事实（`claude_address_facts`）与收据（`claude_receipts`）是只给管理员看的运维事实：邮件永久删除前先归纳留存，永久删除邮件、释放并清空历史、保留期清理都不会清掉它们。这是有意的设计，删信后后缀统计、档位与卡尾号仍可查。
 - 历史邮件由定时任务每 5 分钟分批回填，回填完成前历史收据与标志会陆续出现，不能据空结果断定没有收据。
@@ -237,7 +237,7 @@ count 1–50 默认 1；maxUses 1–1000 默认 1；expiresAt 可选 ISO 8601 �
 | `retention` | `{unclaimedDays,allMessagesDays}`；0–3650 天，0 关闭该项定时清理 |
 | `ai_model` | `{baseUrl,apiKey,model}`；全站唯一的 AI 模型（OpenAI 兼容 Chat Completions），翻译与验证码 AI 兜底共用；三项都非空才算已配置。baseUrl 为 https 根地址，不含 `/chat/completions`；apiKey 只写，回显为 `******`，提交 `******` 保留原值、空串清除；沿用已存 Key 时 baseUrl 的 origin 与路径必须与已保存的一致（协议、主机、端口或路径变化都算换了接口，末尾斜杠视为相同），否则仍提交 `******` 返回 400 `validation_failed`，需要重新填写 apiKey，防止已存的 Key 被发往新地址；清空 baseUrl 可沿用已存 Key |
 | `translation` | `{enabled,dailyCharsPerUser}`；AI 翻译开关与额度。enabled=true 要求 `ai_model` 已配置，同一请求同时提交两者时按合并后的结果校验（翻译开着时不能单独清空模型）；dailyCharsPerUser 0–10000000，每用户每 UTC 日发送给模型的字符数，0 不限，admin 不豁免 |
-| `hosted_domains` | `{enabled,maxPerUser,maxPendingPerUser,maxPendingTotal,pendingDays,autoClaimLimit}`；用户托管域名开关与额度（Worker 还需配置 Cloudflare 凭据，`/api/config` 的 `hostedDomainsEnabled` 反映两者）。maxPerUser 0–1000（0 不限）为普通用户最多拥有的域名数；maxPendingPerUser 1–100 与 maxPendingTotal 1–1000 限制同时等待 NS 生效的数量，保护站长 Cloudflare 账户的添加额度；pendingDays 1–28 天未改 NS 自动删除；autoClaimLimit 0–100000（默认 0 不限）为每个托管域名自动认领的地址上限，设为正数时域内地址达到后未认领新地址的来信拒收，手动认领始终不受限。管理员不受个人上限，受全站等待数限制。全站托管域名、暂停/恢复与凭据健康检查见 `/api/admin/hosted-domains…`，详情、成员、过户、删除复用 `/api/hosted-domains/:id…`（管理员有全部权限），见[邮箱参考](mailboxes-and-domains.md#用户托管域名) |
+| `hosted_domains` | `{enabled,maxPerUser,maxPendingPerUser,maxPendingTotal,pendingDays,autoClaimLimit}`；用户托管域名开关与额度（Worker 还需配置 Cloudflare 凭据，`/api/config` 的 `hostedDomainsEnabled` 反映两者）。maxPerUser 为非负整数（0 不限）、普通用户最多拥有的域名数；maxPendingPerUser 与 maxPendingTotal 为正整数，限制同时等待 NS 生效的数量，保护站长 Cloudflare 账户的添加额度；这几项都没有本站自定的上限，能托管多少以站长 Cloudflare 账户为准；pendingDays 1–28 天未改 NS 自动删除（从进入等待起算）；autoClaimLimit 非负整数（默认 0 不限）为每个托管域名自动认领的地址上限，设为正数时域内地址达到后未认领新地址的来信拒收，手动认领始终不受限。管理员不受个人上限，受全站等待数限制。全站托管域名、暂停/恢复与凭据健康检查见 `/api/admin/hosted-domains…`，详情、成员、过户、删除复用 `/api/hosted-domains/:id…`（管理员有全部权限），见[邮箱参考](mailboxes-and-domains.md#用户托管域名) |
 | `delivery_events` | `{enabled}`，默认 true；外发投递回执的事件订阅开关。关闭只停止新建订阅，已有订阅的事件仍会回写，见[投递回执与抑制名单](#投递回执与抑制名单) |
 
 外发 dailyRecipients 以每次请求去重后的收件地址计数，不是跨全天同一收件人只计一次；站内/外收件均计入。系统当前策略必须先读取，不把 schema 默认值当线上设置。
@@ -270,7 +270,7 @@ AI 模型默认未配置，翻译与自动 AI 提码默认关闭；翻译与验�
 
 | 方法与 `/api` 路径 | 契约 |
 |---|---|
-| `GET /admin/system-domains/zones?hidden=0\|1&refresh=0\|1` | 账户 zone 分类：`zones` 是可接入（available）与接入中（onboarding，行上带任务摘要），`others` 是已是系统域名、用户托管（管理员名下的会标出）与记录不一致；每次最多预检 10 个可接入 zone 给出 `readiness.verdict`（ready/confirm/blocked/pending），其余 `unchecked`；无凭据时 `configured:false` |
+| `GET /admin/system-domains/zones?hidden=0\|1&refresh=0\|1` | 账户 zone 分类：`zones` 是可接入（available）与接入中（onboarding，行上带任务摘要），`others` 是已是系统域名、用户托管（管理员名下的会标出）与记录不一致；每次最多预检 10 个可接入 zone 给出 `readiness.verdict`（ready/confirm/blocked/pending），其余 `unchecked`；无凭据时 `configured:false`。列表与账户里的 zone 数量一致、不设上限；`complete:false` 表示这次有一页没从 Cloudflare 取到（请求失败或被限流），稍后带 `refresh=1` 重试，不要据此判断某个 zone 不存在 |
 | `GET /admin/system-domains/precheck?mode=existing_zone&zoneId=…` 或 `?mode=new_zone&domain=…` | 只读预检：`checks`（severity none/info/confirm/blocker）、计划 `steps`、`requiredAcks`、`fingerprint`、RDAP 注册商；业务冲突不报错 |
 | `POST /admin/system-domains/onboardings` | 一键接入，体 `{mode,zoneId\|domain,fingerprint?,accept?}`；201 新建，同域名同方式进行中任务重放 200；需确认或有阻断时 409，`error.details.precheck` 带最新预检 |
 | `GET /admin/system-domains/onboardings?active=0\|1` | 任务列表（倒序） |
@@ -280,7 +280,7 @@ AI 模型默认未配置，翻译与自动 AI 提码默认关闭；翻译与验�
 | `POST /admin/system-domains/onboardings/:id/cancel` | 取消，体 `{deleteCreatedZone?}`；只有本任务创建且从未激活的 zone 才能删（`canDeleteZone`），否则 400 |
 | `PUT /admin/system-domains/hidden-zones` | `{domain,hidden,expectedRevision}` 隐藏或恢复可接入列表中的 zone，revision 过期 409 |
 
-流程：读 zones → 选一个 available zone → `verdict=ready` 直接 POST；`confirm` 先 GET precheck，把要确认的变更逐条告诉用户、取得授权后带 `fingerprint` 与 `accept`（即 `requiredAcks`）POST；`blocked` 按 `checks` 里的说明处理后再检测。任务状态 `creating_zone → awaiting_ns → configuring → finalizing → completed`，`needs_confirmation`、`blocked` 等人处理（blocked 每 30 分钟自动复检），每 5 分钟由定时任务推进；轮询详情即可。
+流程：读 zones → 选一个 available zone → `verdict=ready` 直接 POST；`confirm` 先 GET precheck，把要确认的变更逐条告诉用户、取得授权后带 `fingerprint` 与 `accept`（即 `requiredAcks`）POST；`blocked` 按 `checks` 里的说明处理后再检测。任务状态 `creating_zone → awaiting_ns → configuring → finalizing → completed`，`needs_confirmation`、`blocked` 等人处理（blocked 每 30 分钟自动复检），每 5 分钟由定时任务推进；轮询详情即可。接入完成后，每日维护只读巡检全部系统域名（zone 已激活、收件路由开启、catch-all 指向本站 Worker、发信接入且 DNS 就绪），发现漂移只写 Worker 日志（`system_domain.drift`），不改任何配置。
 
 ```bash
 # API="$BASE/api"，AUTH 为管理员 JWT；HPC_ZONE_ID 来自 zones，用户已确认 requiredAcks 中的每一项
@@ -303,7 +303,7 @@ jq --arg zone "$HPC_ZONE_ID" '{mode:"existing_zone",zoneId:$zone,fingerprint:.da
 - 任意读取失败都是阻断项，不会当作「不存在」去写入；不自动回滚，不关闭 Routing、不删除发信子域，只有取消时可删除本任务新建且从未激活的 zone。
 - 系统域名、用户托管域名与进行中的接入任务三方同名互斥；`new_zone` 新建的待激活 zone 与托管域名一起计入 `hosted_domains.maxPendingTotal`。
 - 接入完成前到达的来信按「未认领」收下。之后从系统域名列表移除不会停止 Cloudflare 的收件路由。
-- Cloudflare 调用另有额度：每 5 分钟 120 次；超出或 Cloudflare 返回 429 后的退避期内，这些接口返回 429 `rate_limited`。
+- Cloudflare 调用另有额度：预检、接入与就绪摘要共用每 5 分钟 120 次；账户 zone 全量列表单独计每 5 分钟 300 次（每 50 个 zone 一次）。就绪摘要额度用完时 zone 显示为未检查；列表额度用完或 Cloudflare 返回 429 后的退避期内，这些接口返回 429 `rate_limited`。
 - 审计 action：`system_domain.create`、`.confirm`、`.cancel`、`.complete`、`.zone_delete`、`.fail`、`.hide`、`.unhide`。
 
 ## Key 与管理审计

@@ -5,7 +5,7 @@
 import {
   claudeTierFromAmount,
   type AdminHostedDomainView, type AdminHostedDomainsLookupQuery, type AdminMailboxView, type AdminMailboxesQuery, type AdminUserView,
-  type AdminUsersQuery, type ClaudeAddressFacts, type ClaudeDomainFacts, type ClaudeReceipt, type Role, type UserMailboxPolicy,
+  type AdminUsersQuery, type ClaudeAddressFacts, type ClaudeDomainFacts, type ClaudeReceipt, type ClaudeTier, type Role, type UserMailboxPolicy,
   type UserStatus,
 } from '@hpc-mail/shared';
 import { getEmailDomain } from '../lib/email-address.js';
@@ -180,6 +180,11 @@ interface ReceiptLookupRow {
   card_last4: string | null;
 }
 
+/** 档位只按美元收据推断：其他币种的 100.00、200.00 不是 Max 5x/20x 的价格 */
+function tierOf(row: Pick<ReceiptLookupRow, 'amount_cents' | 'currency'>): ClaudeTier | null {
+  return row.currency === 'USD' ? claudeTierFromAmount(row.amount_cents) : null;
+}
+
 function receiptOf(row: ReceiptLookupRow): ClaudeReceipt {
   return {
     messageId: row.message_id,
@@ -187,7 +192,7 @@ function receiptOf(row: ReceiptLookupRow): ClaudeReceipt {
     subject: row.subject,
     amountCents: row.amount_cents,
     currency: row.currency,
-    tier: claudeTierFromAmount(row.amount_cents),
+    tier: tierOf(row),
     cardLast4: row.card_last4,
   };
 }
@@ -229,7 +234,7 @@ export async function lookupClaudeAddresses(env: Env, addresses: string[]): Prom
       lastAnthropicMailAt: isoOrNull(stat?.last_at),
       loginLinkMails: stat?.login_links ?? 0,
       receipts: rows.map(receiptOf),
-      tier: priced ? claudeTierFromAmount(priced.amount_cents) : null,
+      tier: priced ? tierOf(priced) : null,
     };
   });
 }

@@ -37,7 +37,7 @@ API="$BASE/api"
 hpc '/auth/me'
 ```
 
-成功返回 `{data:{token,user}}`，`user` 含 `id,username,role,createdAt,avatarUrl,twoFactorEnabled`。JWT 默认有效期 7 天，也可能提前因登出、密码变更、账户禁用/删除或会话撤销失效；没有 refresh-token 接口。401 时重新登录需有效凭证，不无限尝试密码。
+成功返回 `{data:{token,user}}`，`user` 含 `id,username,role,createdAt,avatarUrl,twoFactorEnabled`。JWT 默认有效期 7 天，也可能提前因登出、密码变更、账户禁用/删除或会话撤销失效；没有 refresh-token 接口。每个用户最多保留 50 个有效会话，登录（含注册、改密、开关两步验证换发的 token）超出时自动撤销最早的会话，旧 JWT 随即返回 401；脚本应复用同一个 token 或改用 API Key，不要每个任务都重新登录。401 时重新登录需有效凭证，不无限尝试密码。
 
 启用 2FA 的用户需在登录 JSON 的 `totp` 提供当前 6 位码或一次性恢复码。`totp_required` 表示需要追加码；恢复码成功使用后即消耗。同一个 6 位码只能用一次（登录或启用用过之后，再用同一个或更早的码返回 `bad_credentials`），连续两次登录要等下一个码。不要替用户生成/猜测验证码。
 

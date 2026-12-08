@@ -62,7 +62,7 @@ export function bodyFitsInline(text: string, html: string): boolean {
 /**
  * 正文落库：完整 text/html 先写 R2，成功后 D1 只留搜索文本（body_html 为空串）。
  * 只有不带 HTML 的短文本直接留在 D1、不写 R2。R2 写失败向上抛出，调用方不能落一条丢了正文的行。
- * seed 给出确定的对象名（收件用 ingestKey，重投修复覆盖同一对象）；view 复用调用方已有的 HTML 转换。
+ * seed 给出对象名前缀（收件用 ingestKey 加本次尝试的随机后缀：登记过清理的对象名绝不复用，重投修复写新对象）；view 复用调用方已有的 HTML 转换。
  * 不变式：D1 正文被截断或清空的行一定带 bodyR2Key——各版本代码读正文都是「有 bodyR2Key 读 R2，否则读 D1」，
  * 回滚到旧版本也能读全。
  */

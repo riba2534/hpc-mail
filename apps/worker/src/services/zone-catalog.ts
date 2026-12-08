@@ -1,5 +1,6 @@
 /**
- * 系统域名接入的只读侧：Cloudflare 调用额度与全局 429 退避、账户 zone 列表与分类、预检（existing_zone / new_zone）、隐藏列表。
+ * 系统域名接入的只读侧：Cloudflare 调用额度与全局 429 退避、账户 zone 列表与分类、预检（existing_zone / new_zone）、隐藏列表，
+ * 以及系统域名配置的每日只读巡检。
  * zone 归属以 D1 为准（站长账户里的 zone 在 Cloudflare 上看不出是系统还是托管）：
  * system（在系统域名列表）> hosted（hosted_domains，zone id 不一致为 inconsistent）> onboarding（进行中的接入任务）> available。
  * 预检只读、不吞错：读取失败是 unknown 并阻断写入，绝不推断为「不存在」。
@@ -18,24 +19,26 @@ import {
   hostedDomains, settings, systemDomainOnboarding, users,
   type OnboardingAcceptance, type OnboardingPreflightSnapshot,
 } from '../db/schema.js';
+import { runLimited } from '../lib/concurrency.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { AppError, errorText } from '../lib/errors.js';
 import type { AuthUser, Env } from '../types.js';
 import { logAdminAction } from './audit.js';
 import {
-  CloudflareApiError, cloudflareCredentials, findZone, getZone, listAccountZones,
-  type CfPage, type CfZone, type CloudflareCredentials,
+  catchAllTargetsWorker, cfBusyError, cloudflareCredentials, findEnclosingZone, findZone, getAccountZone, getCatchAll, getRouting,
+  isThrottled, listAccountZones, ZONE_PAGE_SIZE,
+  type CfCall, type CfCatchAll, type CfList, type CfPage, type CfZone, type CloudflareCredentials,
 } from './cloudflare.js';
 import {
   ACTIVE_ONBOARDING_COUNT_SQL, hostedTakenSql, ONBOARDING_TERMINAL_SQL, SYSTEM_DOMAIN_COUNT_SQL, maxPendingTotalSql, PENDING_ZONES_TOTAL_SQL,
   systemDomainListedSql,
 } from './domain-occupancy.js';
 import {
-  check, dnssecState, fingerprintOf, INSPECT_CF_CALLS, inspectionReads, inspectMailConfig, lookupRegistrar, planMailChanges,
-  type MailInspection, type MailPlan,
+  check, dnssecState, fingerprintOf, INSPECT_CF_CALLS, inspectionReads, inspectMailConfig, lookupRegistrar, planMailChanges, readSending,
+  routingReady, type CfRead, type MailInspection, type MailPlan,
 } from './mail-provisioning.js';
 import { andGuards, counterResult, counterStatement, counterWithinGuard, minuteWindow, type CounterGuard } from './rate-counter.js';
-import { mergeSettingRows } from './setting.js';
+import { getSettings, mergeSettingRows } from './setting.js';
 
 type OnboardingRow = typeof systemDomainOnboarding.$inferSelect;
 type Actor = Pick<AuthUser, 'id' | 'username'>;
@@ -62,6 +65,14 @@ export const MAX_SYSTEM_DOMAIN_CF_CALLS = 120;
  * 至少留出一次配置（预检 + 写入）的额度给接入任务与管理员的显式操作；超出的摘要显示为 unchecked
  */
 export const READINESS_CF_CALLS_CEILING = 100;
+/** 接入任务、预检与就绪摘要共用的额度 subject */
+const CF_SUBJECT = 'all';
+/**
+ * 账户 zone 列表单独计的额度（同 scope、subject 'zones'）：每 5 分钟 300 次（一次可取约 1.5 万个 zone）。
+ * 大账户一次全量列表要上百页，不能挤占接入任务的 120 次；与接入 120 次、托管 DNS 全站 750 次合计不超过 Token 每 5 分钟 1200 次
+ */
+export const ZONE_LIST_CF_SUBJECT = 'zones';
+export const MAX_ZONE_LIST_CF_CALLS = 300;
 /** 全局退避（settings 行 cf_backoff，{"until": 毫秒}，不进 SETTING_SCHEMAS）：收到 429 后至少停 5 分钟 */
 const MIN_BACKOFF_SECONDS = 300;
 const BACKOFF_UNTIL_SQL = "COALESCE((SELECT json_extract(value, '$.until') FROM settings WHERE key = 'cf_backoff'), 0)";
@@ -69,18 +80,19 @@ const BACKOFF_UNTIL_SQL = "COALESCE((SELECT json_extract(value, '$.until') FROM 
 export const cfWindow = (now = Date.now()): number => minuteWindow(SYSTEM_DOMAIN_CF_WINDOW_MINUTES, now);
 
 /** 守卫：本窗口已用 + calls 不超过上限，且不在 429 退避期内（匿名 ? 绑定，可直接作为 counterStatement 的 guard） */
-export function cfBudgetGuard(calls: number, now = Date.now(), ceiling = MAX_SYSTEM_DOMAIN_CF_CALLS): CounterGuard {
-  return andGuards(counterWithinGuard(SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(now), ceiling - calls),
+export function cfBudgetGuard(calls: number, now = Date.now(), ceiling = MAX_SYSTEM_DOMAIN_CF_CALLS, subject = CF_SUBJECT): CounterGuard {
+  return andGuards(counterWithinGuard(SYSTEM_DOMAIN_CF_SCOPE, subject, cfWindow(now), ceiling - calls),
     { sql: `${BACKOFF_UNTIL_SQL} <= ?`, params: [now] });
 }
 
-export const cfBusyError = (): AppError => new AppError('rate_limited', 'Cloudflare 接口繁忙，请稍后再试');
-
 /** 预占 calls 次调用额度（与退避检查同一条语句）；不够或在退避期内返回 false */
-export async function reserveCfCalls(env: Env, calls: number, ceiling = MAX_SYSTEM_DOMAIN_CF_CALLS): Promise<boolean> {
+export async function reserveCfCalls(
+  env: Env, calls: number, ceiling = MAX_SYSTEM_DOMAIN_CF_CALLS, subject = CF_SUBJECT,
+): Promise<boolean> {
   if (calls <= 0) return true;
   const now = Date.now();
-  const result = await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(now), calls, 0, cfBudgetGuard(calls, now, ceiling)).all();
+  const result = await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, subject, cfWindow(now), calls, 0,
+    cfBudgetGuard(calls, now, ceiling, subject)).all();
   return counterResult(result) !== null;
 }
 
@@ -89,8 +101,8 @@ export async function requireCfCalls(env: Env, calls: number): Promise<void> {
 }
 
 /** Cloudflare 429 的 retry-after 秒数（没有该头为 0）；不是 429 返回 null */
-export function throttleSeconds(error: unknown): number | null {
-  return error instanceof CloudflareApiError && error.status === 429 ? (error.retryAfter ?? 0) : null;
+function throttleSeconds(error: unknown): number | null {
+  return isThrottled(error) ? (error.retryAfter ?? 0) : null;
 }
 
 /** 设置全局退避：now + max(retryAfter, 300) 秒，只延长不缩短；写入失败只记日志 */
@@ -115,20 +127,18 @@ export async function noteThrottle(env: Env, ...errors: unknown[]): Promise<void
 async function cfReadError(env: Env, error: unknown, what: string): Promise<AppError> {
   if (error instanceof AppError) return error;
   await noteThrottle(env, error);
-  if (throttleSeconds(error) !== null) return cfBusyError();
+  if (isThrottled(error)) return cfBusyError();
   return new AppError('internal', `读取 Cloudflare ${what}失败：${errorText(error)}`);
 }
 
 // ---------------------------------------------------------------------------
-// 账户 zone 列表（isolate 内缓存 60 秒）
+// 账户 zone 列表（取全的结果在 isolate 内缓存 60 秒）
 
 const ZONE_CACHE_MS = 60_000;
-const ZONE_PAGE_SIZE = 50;
-const ZONE_MAX_PAGES = 10;
 const ZONE_NOT_VISIBLE = 'Cloudflare 账户中没有该 zone：它可能在其他账户，或站长的 Token 无权访问';
 let zoneCache: { accountId: string; at: number; page: CfPage<CfZone> } | null = null;
 
-const zonePages = (total: number | null) => Math.min(ZONE_MAX_PAGES, Math.max(1, Math.ceil((total ?? 0) / ZONE_PAGE_SIZE)));
+const zonePages = (total: number | null) => Math.max(1, Math.ceil((total ?? 0) / ZONE_PAGE_SIZE));
 
 /** 清空本 isolate 的 zone 列表与就绪摘要缓存（测试、换凭据后使用） */
 export function clearZoneCatalogCache(): void {
@@ -136,39 +146,50 @@ export function clearZoneCatalogCache(): void {
   readinessCache.clear();
 }
 
-/** 账户中 Token 可见的 zone。按上次的总数预占页数，实际页数更多时补记差额 */
+/**
+ * 账户中 Token 可见的全部 zone，数量与 Cloudflare 一致，不设上限。调用额度记在列表自己的 subject 上，不占接入任务的额度：
+ * 按上次的总数预占页数（最多预占一个窗口的上限，账户再大也不会因为预占永远失败），实际请求更多时补记差额。
+ * 某一页失败时 complete=false，限流时设置全局退避；没取全的结果不缓存，下次请求重新拉取。
+ */
 export async function listCatalogZones(env: Env, creds: CloudflareCredentials, refresh = false): Promise<CfPage<CfZone>> {
   const cached = zoneCache;
-  if (!refresh && cached?.accountId === creds.accountId && Date.now() - cached.at < ZONE_CACHE_MS) return cached.page;
-  const estimate = zonePages(cached?.page.total ?? null);
-  await requireCfCalls(env, estimate);
-  let page: CfPage<CfZone>;
+  const fresh = cached !== null && Date.now() - cached.at < ZONE_CACHE_MS;
+  if (!refresh && fresh && cached.accountId === creds.accountId) return cached.page;
+  // 过期的缓存不再常驻（本次仍按它的总数预占）
+  if (!fresh) zoneCache = null;
+  const estimate = Math.min(zonePages(cached?.page.total ?? null), MAX_ZONE_LIST_CF_CALLS);
+  if (!(await reserveCfCalls(env, estimate, MAX_ZONE_LIST_CF_CALLS, ZONE_LIST_CF_SUBJECT))) throw cfBusyError();
+  let list: CfList<CfZone>;
   try {
-    page = await listAccountZones(creds, { maxPages: ZONE_MAX_PAGES });
+    list = await listAccountZones(creds);
   } catch (error) {
     throw await cfReadError(env, error, '域名列表');
   }
-  const used = page.complete ? zonePages(page.total ?? page.items.length) : ZONE_MAX_PAGES;
-  if (used > estimate) {
-    await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(), used - estimate).run()
+  if (list.error !== undefined) {
+    console.error('Cloudflare 域名列表没有取全:', errorText(list.error));
+    await noteThrottle(env, list.error);
+  }
+  if (list.calls > estimate) {
+    await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, ZONE_LIST_CF_SUBJECT, cfWindow(), list.calls - estimate).run()
       .catch((error) => console.error('补记 Cloudflare 调用额度失败:', error));
   }
-  zoneCache = { accountId: creds.accountId, at: Date.now(), page };
+  const page: CfPage<CfZone> = { items: list.items, complete: list.complete, total: list.total };
+  zoneCache = page.complete ? { accountId: creds.accountId, at: Date.now(), page } : null;
   return page;
 }
 
-/** 按 zone ID 找到账户中的 zone（缓存里没有时刷新一次列表），再读一次最新状态；看不到时 404 */
+/**
+ * 按 zone ID 直接读本账户的 zone（与列表脱钩，账户里有多少 zone 都能找到）：不存在或属于其他账户时 404；
+ * 超时、5xx 为 500，429 设置退避并返回 429，都不当作不存在。调用方预占 1 次调用额度
+ */
 export async function resolveAccountZone(env: Env, creds: CloudflareCredentials, zoneId: string): Promise<CfZone> {
-  const byId = (page: CfPage<CfZone>) => page.items.find((zone) => zone.id === zoneId);
-  const listed = byId(await listCatalogZones(env, creds)) ?? byId(await listCatalogZones(env, creds, true));
-  if (!listed) throw new AppError('not_found', ZONE_NOT_VISIBLE);
   let zone: CfZone | null;
   try {
-    zone = await getZone(creds, zoneId, listed.name);
+    zone = await getAccountZone(creds, zoneId);
   } catch (error) {
     throw await cfReadError(env, error, ' zone ');
   }
-  if (!zone || (zone.account?.id && zone.account.id !== creds.accountId)) throw new AppError('not_found', ZONE_NOT_VISIBLE);
+  if (!zone) throw new AppError('not_found', ZONE_NOT_VISIBLE);
   return { ...zone, name: zone.name.toLowerCase() };
 }
 
@@ -372,7 +393,8 @@ export async function evaluateNewZone(env: Env, creds: CloudflareCredentials, do
 // 隐藏列表（settings 行 system_domains：{"hiddenZones": string[], "revision": n}，不进 SETTING_SCHEMAS，直读 D1）
 
 const HIDDEN_KEY = 'system_domains';
-export const MAX_HIDDEN_ZONES = 500;
+/** 隐藏列表不限个数（与账户里的 zone 一样多也行），只按 settings 单行的存储体积兜底（D1 单行约 2MB） */
+const MAX_HIDDEN_ZONES_BYTES = 1024 * 1024;
 
 function parseHidden(value: string | null | undefined): SystemDomainHiddenZones {
   try {
@@ -400,13 +422,14 @@ export async function updateHiddenZones(
   const has = current.hiddenZones.includes(req.domain);
   if (has === req.hidden) return current;
   const hiddenZones = req.hidden ? [...current.hiddenZones, req.domain] : current.hiddenZones.filter((item) => item !== req.domain);
-  if (hiddenZones.length > MAX_HIDDEN_ZONES) throw new AppError('validation_failed', `最多隐藏 ${MAX_HIDDEN_ZONES} 个域名`);
   const next = { hiddenZones, revision: current.revision + 1 };
+  const value = JSON.stringify(next);
+  if (value.length > MAX_HIDDEN_ZONES_BYTES) throw new AppError('validation_failed', '隐藏列表超过存储上限，请先恢复一些不再需要隐藏的域名');
   const written = await env.db.prepare(`INSERT INTO settings (key, value)
       SELECT ?1, ?2 WHERE ?3 = COALESCE((SELECT json_extract(value, '$.revision') FROM settings WHERE key = ?1), 0)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
       WHERE COALESCE(json_extract(settings.value, '$.revision'), 0) = ?3 RETURNING key`)
-    .bind(HIDDEN_KEY, JSON.stringify(next), current.revision).first();
+    .bind(HIDDEN_KEY, value, current.revision).first();
   if (!written) throw new AppError('conflict', '隐藏列表已被其他请求修改，请刷新后重试');
   await logAdminAction(env, actor, req.hidden ? 'system_domain.hide' : 'system_domain.unhide', req.domain, '', ip);
   return next;
@@ -536,4 +559,140 @@ export async function zonesView(
     complete: page.complete,
     hiddenRevision: hidden.revision,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 每日巡检：系统域名在 Cloudflare 上的收发配置有没有被改动（只读，发现漂移只记日志，不修改任何配置）
+
+/** 同时巡检的域名数与每轮墙钟上限；系统域名最多 64 个、每个约 4–5 次只读调用 */
+const PATROL_CONCURRENCY = 4;
+const PATROL_DEADLINE_MS = 60_000;
+
+type PatrolCheck = 'zone' | 'routing' | 'catchAll' | 'sending';
+
+/** 本轮巡检：调用计数；收到 429 后记下并不再发起新的读取 */
+interface Patrol {
+  creds: CloudflareCredentials;
+  calls: number;
+  throttle?: unknown;
+}
+
+/** 本轮收到了 429：中止 */
+class PatrolThrottled extends Error {}
+
+/** 巡检的单次调用：计数；本轮已收到 429 时不再发起，收到 429 记下后抛出 PatrolThrottled 中止本轮 */
+function patrolCall(patrol: Patrol): CfCall {
+  return async (request) => {
+    if (patrol.throttle !== undefined) throw new PatrolThrottled();
+    patrol.calls += 1;
+    try {
+      return await request();
+    } catch (error) {
+      if (!isThrottled(error)) throw error;
+      patrol.throttle ??= error;
+      throw new PatrolThrottled();
+    }
+  };
+}
+
+/** 一项读取（可含多次调用）：429 以外的失败作为读取失败返回（不当作漂移） */
+async function patrolRead<T>(read: Promise<T>): Promise<CfRead<T>> {
+  try {
+    return { ok: true, value: await read };
+  } catch (error) {
+    if (error instanceof PatrolThrottled) throw error;
+    return { ok: false, error };
+  }
+}
+
+const describeCatchAll = (rule: CfCatchAll): string => {
+  const action = rule.actions?.[0];
+  return `${rule.enabled ? 'enabled' : 'disabled'} ${action?.type ?? 'none'}${action?.value?.length ? `:${action.value.join(',')}` : ''}`;
+};
+
+/** 巡检一个系统域名：zone 已激活；与 zone 同名时另看收件路由已开启、catch-all 指向本 Worker；发信子域已接入且 DNS 就绪 */
+async function patrolDomain(patrol: Patrol, domain: string): Promise<void> {
+  const { creds } = patrol;
+  const call = patrolCall(patrol);
+  const drifts: { check: PatrolCheck; expected: string; actual: string }[] = [];
+  const unread: { check: PatrolCheck; error: string }[] = [];
+  const drift = (check: PatrolCheck, expected: string, actual: string) => drifts.push({ check, expected, actual });
+  const readOk = <T>(check: PatrolCheck, read: CfRead<T> | null): read is { ok: true; value: T } => {
+    if (read && !read.ok) unread.push({ check, error: errorText(read.error) });
+    return read?.ok === true;
+  };
+
+  // 系统域名可能是某个 zone 的子域：先按同名找，找不到再逐级向上
+  const found = await patrolRead(findEnclosingZone(creds, domain, call));
+  const zone = readOk('zone', found) ? found.value : null;
+  if (found.ok && !zone) drift('zone', 'active', 'missing');
+  else if (zone && zone.status !== 'active') drift('zone', 'active', zone.status);
+  else if (zone) {
+    const zoneId = zone.id;
+    // 收件路由与 catch-all 是 zone 级配置，只核对与 zone 同名的系统域名；子域只看它自己的发信接入
+    const apex = zone.name.toLowerCase() === domain;
+    const [routing, catchAll, sending] = await Promise.all([
+      apex ? patrolRead(call(() => getRouting(creds, zoneId))) : null,
+      apex ? patrolRead(call(() => getCatchAll(creds, zoneId))) : null,
+      patrolRead(readSending(creds, zoneId, domain, call)),
+    ]);
+    if (readOk('routing', routing) && !routingReady(routing.value)) {
+      drift('routing', 'enabled ready', routing.value.enabled ? `enabled ${routing.value.status}` : 'disabled');
+    }
+    if (readOk('catchAll', catchAll) && !catchAllTargetsWorker(catchAll.value, creds.workerName)) {
+      drift('catchAll', `enabled worker:${creds.workerName}`, describeCatchAll(catchAll.value));
+    }
+    if (readOk('sending', sending)) {
+      const { subdomain, dnsStatus } = sending.value;
+      if (!subdomain) drift('sending', 'ready', 'missing');
+      else if (subdomain.enabled === false) drift('sending', 'ready', 'disabled');
+      else if (dnsStatus && dnsStatus.status !== 'ready') drift('sending', 'ready', dnsStatus.status);
+    }
+  }
+
+  const zoneId = zone?.id ?? null;
+  if (drifts.length) {
+    console.error(JSON.stringify({ event: 'system_domain.drift', domain, zoneId, drifts, ...(unread.length ? { unread } : {}) }));
+  } else if (unread.length) {
+    console.warn(JSON.stringify({ event: 'system_domain.inspect_failed', domain, zoneId, unread }));
+  }
+}
+
+/**
+ * 每日巡检系统域名列表里的全部域名：zone 已激活、收件路由已开启、catch-all 指向本 Worker、发信已接入且 DNS 就绪。
+ * 只读，漂移记 system_domain.drift 结构化日志，不修改系统域名的 DNS 或配置；读取失败不算漂移，记 system_domain.inspect_failed。
+ * 没有 Cloudflare 凭据或在 429 退避期内时跳过；读到 429 设置全局退避并中止本轮。实际调用数补记到系统域名的调用额度。
+ * 返回巡检完的域名数
+ */
+export async function inspectSystemDomains(env: Env): Promise<number> {
+  const creds = cloudflareCredentials(env);
+  if (!creds) return 0;
+  const domains = (await getSettings(env)).domains.list.map((entry) => entry.domain);
+  if (!domains.length) return 0;
+  const backoff = await env.db.prepare(`SELECT ${BACKOFF_UNTIL_SQL} AS until`).first<{ until: number }>();
+  if (Number(backoff?.until ?? 0) > Date.now()) {
+    console.warn('系统域名巡检跳过：Cloudflare 接口限流退避中');
+    return 0;
+  }
+  const deadline = Date.now() + PATROL_DEADLINE_MS;
+  const patrol: Patrol = { creds, calls: 0 };
+  let inspected = 0;
+  await runLimited(domains, PATROL_CONCURRENCY, async (domain) => {
+    if (patrol.throttle !== undefined || Date.now() >= deadline) return;
+    try {
+      await patrolDomain(patrol, domain);
+      inspected += 1;
+    } catch (error) {
+      if (!(error instanceof PatrolThrottled)) console.error(`系统域名 ${domain} 巡检失败:`, error);
+    }
+  });
+  if (patrol.calls) {
+    await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, CF_SUBJECT, cfWindow(), patrol.calls).run()
+      .catch((error) => console.error('补记 Cloudflare 调用额度失败:', error));
+  }
+  if (patrol.throttle !== undefined) {
+    await noteThrottle(env, patrol.throttle);
+    console.warn(JSON.stringify({ event: 'system_domain.inspect_aborted', reason: 'cloudflare_429', inspected, total: domains.length }));
+  }
+  return inspected;
 }

@@ -49,9 +49,14 @@ export async function checkDomainOnboarding(
   return { domain, inList, mxReady, spfReady, mxRecords, resolved };
 }
 
-/** 父域仍发布 DS 记录即 DNSSEC 已开启：此时切换 NS 会让解析校验失败，需先在注册商关闭 */
+/**
+ * 父域仍发布 DS 记录即 DNSSEC 已开启：此时切换 NS 会让解析校验失败，需先在注册商关闭。
+ * 应答不是 NOERROR（SERVFAIL 等）时没有结论，抛错交给调用方沿用上次结果
+ */
 export async function hasDnssec(domain: string): Promise<boolean> {
-  return dohAnswers(await dohQuery(domain, 'DS'), RR.DS).length > 0;
+  const body = await dohQuery(domain, 'DS');
+  if (body.Status !== 0) throw new Error(`DoH DS 查询没有结论（Status ${body.Status ?? '缺失'}）`);
+  return dohAnswers(body, RR.DS).length > 0;
 }
 
 const normalizeNs = (name: string) => name.trim().toLowerCase().replace(/\.$/, '');
@@ -59,13 +64,15 @@ const normalizeNs = (name: string) => name.trim().toLowerCase().replace(/\.$/, '
 /**
  * 域名在注册局的 NS 委派（不需要凭据）：先查 RDAP（rdap.org 跳转到注册局，给出的就是父域委派），
  * 失败再用 DoH 查 NS。返回 null 表示无法确定——NS 仍指向某个已删除的 zone 时递归解析通常是 SERVFAIL，
- * 所以查询失败不能当成「没有指向本站」。
+ * 所以查询失败不能当成「没有指向本站」。查到的 NS 列表为空（RDAP 给出空列表或条目缺 ldhName、DoH 没有 NS 应答）
+ * 同样无法确定，不当成「已确认不指向本站」；只有非空列表才是结论。
  */
 export async function lookupDelegation(domain: string): Promise<string[] | null> {
   try {
     const body = await rdapDomain<{ nameservers?: { ldhName?: string }[] }>('https://rdap.org', domain);
     if (Array.isArray(body?.nameservers)) {
-      return body.nameservers.map((ns) => normalizeNs(ns.ldhName ?? '')).filter(Boolean);
+      const names = body.nameservers.map((ns) => normalizeNs(ns.ldhName ?? '')).filter(Boolean);
+      if (names.length) return names;
     }
   } catch {
     // 回落到 DoH
@@ -73,7 +80,8 @@ export async function lookupDelegation(domain: string): Promise<string[] | null>
   try {
     const body = await dohQuery(domain, 'NS');
     if (body.Status !== 0) return null;
-    return dohAnswers(body, RR.NS).map(normalizeNs).filter(Boolean);
+    const names = dohAnswers(body, RR.NS).map(normalizeNs).filter(Boolean);
+    return names.length ? names : null;
   } catch {
     return null;
   }

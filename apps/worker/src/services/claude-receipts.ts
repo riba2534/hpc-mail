@@ -12,6 +12,7 @@ import { readMailBody } from './mail-body.js';
  * - 同一定时任务按 id 游标分批回填（backfillClaudeReceipts），只扫 1 小时之前的行，追上后继续跟随新行，
  *   定时任务中断超过 1 小时的漏网之鱼也由它补上；
  * - 永久删除前与删除同一个 batch 用纯 SQL 采集（harvestReceiptsPurgeStatement），邮件删掉后收据仍在。
+ * 已记录但缺金额或卡尾号、原邮件仍在的收据，由回填之后的补全（fillIncompleteReceipts）按 claude_receipts.id 游标读全文补齐。
  */
 
 /**
@@ -38,12 +39,23 @@ const WINDOW_LIMIT = 50;
 /** 回填单轮按 id 检查的行数与最多记录的收据数 */
 const RECEIPT_BACKFILL_SCAN_ROWS = 1000;
 const BACKFILL_MAX_RECEIPTS = 200;
-/** 单轮最多读 R2 全文的次数与时长（正文里找不到金额、且全文在 R2 时才读）；超出的收据留给下一轮 */
+/**
+ * 单轮最多读 R2 全文的次数与时长（正文里缺金额或卡尾号、且全文在 R2 时才读）；超出的收据留给下一轮。
+ * 采集、回填与补全各用一份：历史行的预览里多半没有卡尾号，回填会把额度用满，补全共用就永远轮不到
+ */
 const R2_READS_PER_RUN = 10;
 const R2_TIME_PER_RUN_MS = 10_000;
 
+/** 补全单轮按 id 检查的收据行数与最多改写的行数 */
+const FILL_SCAN_ROWS = 500;
+const FILL_MAX_ROWS = 50;
+/** 同一行连续这么多轮读不出全文（对象损坏等持续性错误）就越过它，不让补全永久停在这一行 */
+const FILL_MAX_READ_FAILURES = 3;
+
 /** 进度行的 key：不在 SETTING_SCHEMAS 中，设置读取与管理接口都不会带出它 */
 export const RECEIPT_BACKFILL_PROGRESS_KEY = 'maintenance.claude_receipts';
+/** 补全进度：形状同回填进度，cursor 为已检查到的 claude_receipts.id，recorded 为累计补全的行数，另带重试计数 */
+export const RECEIPT_FILL_PROGRESS_KEY = 'maintenance.claude_receipts_fill';
 
 export interface ReceiptBackfillProgress {
   /** 已检查到的最大 id */
@@ -53,6 +65,12 @@ export interface ReceiptBackfillProgress {
   /** 游标已追到 1 小时前的最新行：历史收据已回填完，此后每轮只检查新行 */
   caughtUp: boolean;
   updatedAt: number;
+}
+
+export interface ReceiptFillProgress extends ReceiptBackfillProgress {
+  /** 上一轮停在哪一行（读全文出错）与这一行已连续失败的轮数；没有停住时都为 0，旧进度缺这两个字段按 0 处理 */
+  retryId: number;
+  retries: number;
 }
 
 export interface ParsedReceipt {
@@ -71,7 +89,7 @@ const AMOUNT_PATTERNS = [
 /** `Paid on … with - 1234`，卡组织名可能出现在破折号前（`with Visa - 1234`） */
 const CARD_PATTERN = /\bwith\s+(?:[A-Za-z][A-Za-z ]{0,20}\s)?-\s*(\d{4})(?!\d)/;
 
-/** 从收据正文解析金额（美分）、币种与卡尾号；解析不到的为 null */
+/** 从收据正文解析金额（最小货币单位，美元即美分）、币种与卡尾号；解析不到的为 null */
 export function parseClaudeReceipt(text: string): ParsedReceipt {
   let amountCents: number | null = null;
   let currency: string | null = null;
@@ -85,6 +103,20 @@ export function parseClaudeReceipt(text: string): ParsedReceipt {
     break;
   }
   return { amountCents, currency, cardLast4: CARD_PATTERN.exec(text)?.[1] ?? null };
+}
+
+const complete = (parsed: ParsedReceipt) => parsed.amountCents !== null && parsed.cardLast4 !== null;
+
+/** 合并两次解析，先给的优先：金额与币种成对取，卡尾号各自补 */
+function mergeParsed(first: ParsedReceipt, second: ParsedReceipt): ParsedReceipt {
+  const priced = first.amountCents !== null ? first : second;
+  return { amountCents: priced.amountCents, currency: priced.currency, cardLast4: first.cardLast4 ?? second.cardLast4 };
+}
+
+/** 解析完整正文：纯文本缺的字段再从 HTML 转出的文本补 */
+function parseFullBody(text: string, html: string): ParsedReceipt {
+  const fromText = parseClaudeReceipt(text);
+  return complete(fromText) || !html ? fromText : mergeParsed(fromText, parseClaudeReceipt(htmlToText(html)));
 }
 
 interface ReceiptRow {
@@ -110,22 +142,23 @@ interface Budget { r2: number; until: number }
 
 const newBudget = (): Budget => ({ r2: R2_READS_PER_RUN, until: Date.now() + R2_TIME_PER_RUN_MS });
 
+const budgetLeft = (budget: Budget) => budget.r2 > 0 && Date.now() < budget.until;
+
 /**
- * 解析一封收据：先看 D1 里的正文；找不到金额且全文在 R2 时读全文（纯文本，没有时用 HTML 转出的文本）。
- * R2 次数或时长用完返回 null（留给下一轮）；R2 读取出错时按 D1 正文的解析结果记录，不卡住回填。
+ * 解析一封收据：先看 D1 里的正文；缺金额或卡尾号、且全文在 R2 时读全文（纯文本，缺的再用 HTML 转出的文本补）。
+ * R2 次数或时长用完返回 null（留给下一轮）；R2 读取出错时先按 D1 正文的解析结果记录，不卡住回填，
+ * 缺的字段由补全步骤之后重读（它的游标只在读到全文后才越过这一行）。
  */
 async function recordOf(env: Env, row: ReceiptRow, budget: Budget): Promise<ReceiptRecord | null> {
   let parsed = parseClaudeReceipt(row.body_text);
-  if (parsed.amountCents === null && row.body_r2_key) {
-    if (budget.r2 <= 0 || Date.now() >= budget.until) return null;
+  if (!complete(parsed) && row.body_r2_key) {
+    if (!budgetLeft(budget)) return null;
     budget.r2--;
     try {
       const full = await readMailBody(env, { bodyText: row.body_text, bodyHtml: '', bodyR2Key: row.body_r2_key });
-      const fromText = parseClaudeReceipt(full.bodyText);
-      const fromFull = fromText.amountCents === null && full.bodyHtml ? parseClaudeReceipt(htmlToText(full.bodyHtml)) : fromText;
-      parsed = { ...fromFull, cardLast4: fromFull.cardLast4 ?? parsed.cardLast4 };
+      parsed = mergeParsed(parseFullBody(full.bodyText, full.bodyHtml), parsed);
     } catch (error) {
-      console.error('收据全文读取失败，按 D1 正文记录:', row.id, error);
+      console.error('收据全文读取失败，先按 D1 正文记录，缺的字段留给补全:', row.id, error);
     }
   }
   return { messageId: row.id, address: row.address, domain: row.domain, receivedAt: row.created_at, subject: row.subject, ...parsed };
@@ -190,18 +223,23 @@ function parseProgress(raw: string | undefined): ReceiptBackfillProgress {
 }
 
 /**
- * 历史回填一批（每 5 分钟的定时任务调用），返回本轮新记录的收据数。
+ * 历史回填一批（每 5 分钟的定时任务调用），返回本轮新记录的收据数；之后用补全自己的 R2 额度补全缺字段的收据。
  * 只检查创建满 1 小时的行（更新的由最近窗口采集负责）；碰到更新的行或取不满一批即 caughtUp，之后每轮从游标继续检查新行。
- * D1 往返：读进度 1 次、取行 1 次、写收据与进度 1 次（同一事务）。
+ * D1 往返：读进度 1 次、取行 1 次、写收据与进度 1 次（同一事务），补全另见 fillIncompleteReceipts。
  */
 export async function backfillClaudeReceipts(env: Env, now = Date.now(), scanRows = RECEIPT_BACKFILL_SCAN_ROWS): Promise<number> {
+  const inserted = await backfillBatch(env, now, scanRows, newBudget());
+  await fillIncompleteReceipts(env, now);
+  return inserted;
+}
+
+async function backfillBatch(env: Env, now: number, scanRows: number, budget: Budget): Promise<number> {
   const stored = await env.db.prepare('SELECT value FROM settings WHERE key = ?1')
     .bind(RECEIPT_BACKFILL_PROGRESS_KEY).first<{ value: string }>();
   const progress = parseProgress(stored?.value);
   const { results } = await env.db.prepare(RECEIPT_BACKFILL_SCAN_SQL).bind(progress.cursor, scanRows, now - RECEIPT_WINDOW_MS)
     .all<ReceiptRow & { receipt: number }>();
 
-  const budget = newBudget();
   const records: ReceiptRecord[] = [];
   let cursor = progress.cursor;
   // 取不满一批：游标之后要么已到最新一行，要么下一行就在窗口内
@@ -236,6 +274,100 @@ export async function backfillClaudeReceipts(env: Env, now = Date.now(), scanRow
     console.log(JSON.stringify({ event: 'claude_receipts_backfill', cursor, inserted, caughtUp }));
   }
   return inserted;
+}
+
+/**
+ * 补全扫描（导出供 EXPLAIN 回归）：游标之后按主键取一批收据，只有缺金额或卡尾号的才按主键连原邮件取正文；
+ * 原邮件已删除的 source_id 为 null（补不了，直接越过）。?1 游标 id、?2 批量
+ */
+export const RECEIPT_FILL_SCAN_SQL = `WITH scanned AS MATERIALIZED (
+    SELECT id, message_id, amount_cents, currency, card_last4 FROM claude_receipts WHERE id > ?1 ORDER BY id LIMIT ?2)
+  SELECT s.id, s.amount_cents, s.currency, s.card_last4, m.id AS source_id, m.body_text, m.body_html, m.body_r2_key
+  FROM scanned s LEFT JOIN messages m ON (s.amount_cents IS NULL OR s.card_last4 IS NULL) AND m.id = s.message_id
+  ORDER BY s.id`;
+
+interface FillRow {
+  id: number;
+  amount_cents: number | null;
+  currency: string | null;
+  card_last4: string | null;
+  source_id: number | null;
+  body_text: string | null;
+  body_html: string | null;
+  body_r2_key: string | null;
+}
+
+/** 旧进度没有重试字段、或字段不合法时按 0 处理 */
+function parseFillProgress(raw: string | undefined): ReceiptFillProgress {
+  const progress = parseProgress(raw) as Partial<ReceiptFillProgress> & ReceiptBackfillProgress;
+  const count = (value: unknown) => (Number.isSafeInteger(value) && (value as number) > 0 ? value as number : 0);
+  return { ...progress, retryId: count(progress.retryId), retries: count(progress.retries) };
+}
+
+/**
+ * 补全已记录的收据：缺金额或卡尾号、原邮件仍在的，读完整正文（R2 或 D1 里的全文，含 HTML）重新解析，只填空着的字段，
+ * 已有的值不改，幂等。按 claude_receipts.id 游标推进，每行读到全文后才越过它；R2 读取出错或额度用完就停，留给下一轮。
+ * 同一行连续 FILL_MAX_READ_FAILURES 轮读取出错（对象损坏等）才放弃并越过它，计数记在进度里。
+ * 返回本轮改写的行数。D1 往返：读进度 1 次、取行 1 次、写字段与进度 1 次（同一事务）。
+ */
+export async function fillIncompleteReceipts(env: Env, now = Date.now(), budget: Budget = newBudget()): Promise<number> {
+  const stored = await env.db.prepare('SELECT value FROM settings WHERE key = ?1')
+    .bind(RECEIPT_FILL_PROGRESS_KEY).first<{ value: string }>();
+  const progress = parseFillProgress(stored?.value);
+  const { results } = await env.db.prepare(RECEIPT_FILL_SCAN_SQL).bind(progress.cursor, FILL_SCAN_ROWS).all<FillRow>();
+
+  const fills: (ParsedReceipt & { id: number })[] = [];
+  let cursor = progress.cursor;
+  // 本轮停在读取出错的行时记下它与连续失败的轮数；越过之后清零
+  let retryId = 0;
+  let retries = 0;
+  for (const row of results) {
+    if (row.source_id !== null) {
+      if (fills.length >= FILL_MAX_ROWS) break;
+      let full: { bodyText: string; bodyHtml: string };
+      if (row.body_r2_key) {
+        if (!budgetLeft(budget)) break;
+        budget.r2--;
+        try {
+          full = await readMailBody(env, { bodyText: row.body_text ?? '', bodyHtml: '', bodyR2Key: row.body_r2_key });
+        } catch (error) {
+          const failures = progress.retryId === row.id ? progress.retries + 1 : 1;
+          if (failures < FILL_MAX_READ_FAILURES) {
+            console.error('收据全文读取失败，留给下一轮补全:', row.id, failures, error);
+            retryId = row.id;
+            retries = failures;
+            break;
+          }
+          console.error('收据全文连续读取失败，放弃补全这一行:', row.id, failures, error);
+          cursor = row.id;
+          continue;
+        }
+      } else {
+        full = { bodyText: row.body_text ?? '', bodyHtml: row.body_html ?? '' };
+      }
+      const current = { amountCents: row.amount_cents, currency: row.currency, cardLast4: row.card_last4 };
+      const merged = mergeParsed(current, parseFullBody(full.bodyText, full.bodyHtml));
+      if (merged.amountCents !== current.amountCents || merged.cardLast4 !== current.cardLast4) fills.push({ id: row.id, ...merged });
+    }
+    cursor = row.id;
+  }
+
+  // 游标没动但重试计数变了也要写回，否则持续出错的行每轮都从第 1 次算起
+  if (cursor === progress.cursor && retryId === progress.retryId && retries === progress.retries) return 0;
+  const next: ReceiptFillProgress = { cursor, recorded: progress.recorded + fills.length,
+    caughtUp: results.length < FILL_SCAN_ROWS && cursor === (results.at(-1)?.id ?? cursor), updatedAt: now, retryId, retries };
+  // 只填空着的字段（金额与币种成对）；进度按读到的原值比较后写入，并发的另一轮已推进时不覆盖（填字段本身幂等）
+  const batch = await env.db.batch([
+    ...fills.map((fill) => env.db.prepare(`UPDATE claude_receipts SET amount_cents = coalesce(amount_cents, ?2),
+        currency = CASE WHEN amount_cents IS NULL THEN ?3 ELSE currency END, card_last4 = coalesce(card_last4, ?4) WHERE id = ?1`)
+      .bind(fill.id, fill.amountCents, fill.currency, fill.cardLast4)),
+    env.db.prepare(`INSERT INTO settings (key, value) VALUES (?1, ?2)
+      ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE settings.value IS ?3`)
+      .bind(RECEIPT_FILL_PROGRESS_KEY, JSON.stringify(next), stored?.value ?? null),
+  ]);
+  const filled = batch.slice(0, fills.length).reduce((sum, result) => sum + (result.meta.changes ?? 0), 0);
+  if (filled) console.log(JSON.stringify({ event: 'claude_receipts_fill', cursor, filled }));
+  return filled;
 }
 
 /**

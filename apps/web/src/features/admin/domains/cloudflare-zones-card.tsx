@@ -304,7 +304,7 @@ export function CloudflareZonesCard() {
       {!view.complete && (
         <p className="flex items-center gap-1.5 text-xs text-caution">
           <AlertTriangle aria-hidden className="size-3.5" />
-          账户中的 zone 太多，只列出了前一部分。
+          这次没能从 Cloudflare 取全 zone 列表（请求失败或被限流），下面只是其中一部分，请稍后点「刷新」重试。
         </p>
       )}
 

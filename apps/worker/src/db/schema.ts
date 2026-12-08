@@ -162,7 +162,12 @@ export const sessions = sqliteTable(
     revokedAt: integer('revoked_at', { mode: 'timestamp_ms' }),
     createdAt: createdAtColumn(),
   },
-  (t) => [index('idx_sessions_user').on(t.userId), index('idx_sessions_expiry').on(t.expiresAt)],
+  (t) => [
+    index('idx_sessions_user').on(t.userId),
+    index('idx_sessions_expiry').on(t.expiresAt),
+    // 会话上限裁剪：只读这个用户未吊销的会话，按创建时间倒序取保留名单
+    index('idx_sessions_user_live').on(t.userId, t.createdAt, t.id).where(sql`${t.revokedAt} IS NULL`),
+  ],
 );
 
 /** 发信幂等记录：先原子占位，再执行真实副作用；完成结果可安全重放。 */
@@ -186,6 +191,8 @@ export const idempotencyRecords = sqliteTable(
   (t) => [
     primaryKey({ columns: [t.actorType, t.actorId, t.key] }),
     index('idx_idempotency_created').on(t.createdAt),
+    // 超时占位回收：pending 且未绑定发件行的，正常时为 0 行
+    index('idx_idempotency_pending_unbound').on(t.updatedAt).where(sql`${t.status} = 'pending' AND ${t.messageId} IS NULL`),
   ],
 );
 
@@ -365,6 +372,8 @@ export const hostedDomains = sqliteTable(
     syncLeaseUntil: integer('sync_lease_until', { mode: 'timestamp_ms' }),
     /** 首次确认 Cloudflare 中查不到该 zone 的时间：间隔复核仍查不到才判为已迁走，期间可照常收信 */
     zoneMissingAt: integer('zone_missing_at', { mode: 'timestamp_ms' }),
+    /** 进入等待 NS（添加、重新接入，或曾生效后 zone 回到 pending）的时间：到期撤回、等待退避与 expiresAt 都按它；zone 生效或迁走时清空 */
+    pendingSince: integer('pending_since', { mode: 'timestamp_ms' }),
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull().default(sql`(unixepoch() * 1000)`),
     createdAt: createdAtColumn(),
   },
@@ -700,6 +709,8 @@ export const drafts = sqliteTable(
     origin: text('origin').notNull().default(''),
     /** 发送次数（每次发送占用一个新的幂等键 = 该值） */
     attempt: integer('attempt').notNull().default(0),
+    /** 本次安排定时时的 attempt：定时重试次数按 attempt - 该值计，每次安排重新起算（attempt 本身单调递增，不清零） */
+    scheduleAttemptBase: integer('schedule_attempt_base').notNull().default(0),
     /** sending 状态的开始时间（租约）；超时由定时任务按幂等记录判定结果 */
     claimedAt: integer('claimed_at', { mode: 'timestamp_ms' }),
     /** 发送后对应的发件行 */

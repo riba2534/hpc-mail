@@ -4,6 +4,7 @@ import { signToken, verifyToken } from '../src/lib/jwt.js';
 import { decodeCursor, encodeCursor } from '../src/lib/pagination.js';
 import {
   assertNoHeaderInjection,
+  cleanHeaderPhrase,
   getEmailDomain,
   normalizeEmail,
   validateLocalPart,
@@ -97,6 +98,14 @@ describe('email-address', () => {
   it('头注入断言抛错', () => {
     expect(() => assertNoHeaderInjection('safe')).not.toThrow();
     expect(() => assertNoHeaderInjection('bad\r\nInjected: 1')).toThrow(AppError);
+  });
+  it('cleanHeaderPhrase 把控制字符与 U+2028/2029 连同两侧空白折成一个空格，普通空白原样保留', () => {
+    expect(cleanHeaderPhrase('  Evil \r\n Bcc: x@example.com\u0007 ')).toBe('Evil Bcc: x@example.com');
+    expect(cleanHeaderPhrase('A\u2028B \u2029\tC')).toBe('A B C');
+    expect(cleanHeaderPhrase('Ada  Lovelace')).toBe('Ada  Lovelace');
+    // 超长空白串按整段处理，不会回溯退化成平方级
+    const spaced = `a${' '.repeat(200_000)}b`;
+    expect(cleanHeaderPhrase(spaced)).toBe(spaced);
   });
   it('validateLocalPart 归一化并拒绝非法', () => {
     expect(validateLocalPart(' Test.User ')).toBe('test.user');

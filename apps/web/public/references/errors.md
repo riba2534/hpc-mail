@@ -52,7 +52,7 @@ API Key 缺少接口要求的 scope（HTTP 403 `forbidden`），`fix` 写明缺�
 
 ## send_in_progress
 
-同一个 `Idempotency-Key` 的发送正在处理或结果待确认（HTTP 409）。不要换 Key 重发；用 `GET /v1/messages?direction=outbound` 查看发送结果，稍后用同一个 Key 重试可以拿到原结果。发件记录停在 `pending` 超过 1 小时会被标为 `unknown`，之后同一个 Key 返回 201 与 `status:"unknown"`；`unknown` 的收件人可能已经收到，补发前先确认。
+同一个 `Idempotency-Key` 的发送正在处理或结果待确认（HTTP 409）。不要换 Key 重发；用 `GET /v1/messages?direction=outbound` 查看发送结果，稍后用同一个 Key 重试可以拿到原结果。发件记录停在 `pending` 超过 1 小时会被标为 `unknown`，之后同一个 Key 返回 201 与 `status:"unknown"`；`unknown` 的收件人可能已经收到，补发前先确认。如果原请求在生成发件记录之前就中断了（没有发件记录），这个占位 15 分钟后自动收回，之后用同一个 Key、同一请求体重试会正常发送。
 
 ## source_unavailable
 

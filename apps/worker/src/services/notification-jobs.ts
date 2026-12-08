@@ -1,7 +1,7 @@
-import { and, asc, desc, eq, inArray, isNotNull, lt, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, lte, sql } from 'drizzle-orm';
 import { normalizeEmail, getEmailDomain } from '../lib/email-address.js';
 import { DEFAULT_USER_NOTIFY_PREFS } from '@hpc-mail/shared';
-import { chunk, d1Statement } from '../lib/d1.js';
+import { chunk, d1Statement, deleteInBatches } from '../lib/d1.js';
 import type { NotificationHealth } from '@hpc-mail/shared';
 export type { NotificationHealth, NotificationDeliveryView } from '@hpc-mail/shared';
 import { createDb } from '../db/client.js';
@@ -43,6 +43,10 @@ interface Payload {
 const MAIL_CHANNELS = ['feishu', 'pushdeer', 'webhook'] as const;
 const PROCESSING_LEASE_MS = 2 * 60_000;
 const SOURCE_PURGED = '源邮件已永久删除，不再推送';
+/** 飞书、PushDeer 每轮（入队或手动重试）自动尝试的次数；通用 Webhook 只发一次 */
+const AUTO_ATTEMPTS = 3;
+/** 补录只看收妥满这么久的邮件：收件链路要等 AI 提码（最长约 10 秒）才入队，过早补录会抢先用空验证码入队并按去重键挡掉正常入队 */
+const REPAIR_MIN_AGE_MS = 90_000;
 
 /** 永久删除邮件时载荷被清空（purgeStatements）；这类任务不再推送 */
 function payloadPurged(payload: Record<string, unknown>): boolean {
@@ -74,7 +78,7 @@ export async function enqueueMailNotifications(
       const fullBody = input.mailText?.plain ?? (input.text || htmlToText(input.html || ''));
       return payload = { message: input.message, body: fullBody.slice(0, 4000), bodyTruncated: fullBody.length > 4000 };
     };
-    const rows: typeof notificationJobs.$inferInsert[] = [];
+    const rows: { userId: number; channel: Channel; maxAttempts: number; dedupeKey: string }[] = [];
     for (let i = 0; i < ownerIds.length; i++) {
       const result = prefs[i]!;
       if (result.status !== 'fulfilled') {
@@ -84,20 +88,23 @@ export async function enqueueMailNotifications(
       for (const channel of MAIL_CHANNELS) {
         if (!result.value[channel].enabled) continue;
         rows.push({
-          userId: ownerIds[i]!, messageId: input.message.id, channel,
-          payload: payloadOf() as unknown as Record<string, unknown>,
-          maxAttempts: channel === 'webhook' ? 1 : 3,
-          nextAttemptAt: now, createdAt: now, updatedAt: now,
+          userId: ownerIds[i]!, channel, maxAttempts: channel === 'webhook' ? 1 : AUTO_ATTEMPTS,
           dedupeKey: `mail:${input.message.id}:${ownerIds[i]}:${channel}`,
         });
       }
     }
-    // 每条有多个 bind，必须小批次以遵守 D1 的参数上限；全部写入与「已入队」标记合成一个事务往返。
+    // 全部任务一条语句写入（行放进 json_each，绑定参数个数与行数无关），与「已入队」标记合成一个事务往返。
+    // 源邮件已永久删除或正在删除（purge_token）时不写：否则晚到的入队会在 purgeStatements 清空载荷之后重新留下主题、验证码与正文摘录
     const db = createDb(env);
     const statements: D1PreparedStatement[] = [];
-    for (let start = 0; start < rows.length; start += 5) {
-      statements.push(d1Statement(env, db.insert(notificationJobs).values(rows.slice(start, start + 5))
-        .onConflictDoNothing({ target: notificationJobs.dedupeKey }).returning({ id: notificationJobs.id })));
+    if (rows.length) {
+      statements.push(env.db.prepare(`INSERT INTO notification_jobs
+          (user_id, message_id, channel, payload, max_attempts, next_attempt_at, created_at, updated_at, dedupe_key)
+        SELECT json_extract(value, '$.userId'), ?1, json_extract(value, '$.channel'), ?2, json_extract(value, '$.maxAttempts'), ?3, ?3, ?3,
+          json_extract(value, '$.dedupeKey')
+        FROM json_each(?4) WHERE EXISTS (SELECT 1 FROM messages WHERE messages.id = ?1 AND messages.purge_token IS NULL)
+        ON CONFLICT (dedupe_key) DO NOTHING RETURNING id`)
+        .bind(input.message.id, JSON.stringify(payloadOf()), now.getTime(), JSON.stringify(rows)));
     }
     const insertCount = statements.length;
     // Webhook v2 的 mail.received 投递在同一事务里入队（不多一次往返），载荷在首次投递时构造
@@ -126,19 +133,26 @@ export async function enqueueMailNotifications(
 }
 
 /**
- * 只恢复新收件快照；历史无快照邮件不重新归属，也不会在用户认领后补推给新主人。
+ * 待补录的收件（导出供 EXPLAIN 回归）。?1 收件时间上限（now - REPAIR_MIN_AGE_MS）、?2 上限。
  * 规划器在无统计信息时会选 direction/deleted_at 类索引扫遍全部收件，必须 INDEXED BY
- * 部分索引 idx_messages_notification_outbox（只含待补录行）。先取元数据，正文逐条再读，
+ * 部分索引 idx_messages_notification_outbox（只含待补录行，(created_at, id) 有序，时间上限是索引上的区间）。
+ */
+export const NOTIFICATION_REPAIR_SQL = `SELECT id, address, from_address, from_name, subject, verification_code,
+    verification_link, preview, created_at, notify_owner_ids
+  FROM messages INDEXED BY idx_messages_notification_outbox
+  WHERE notify_owner_ids IS NOT NULL AND notifications_queued_at IS NULL AND deleted_at IS NULL AND created_at < ?1
+    AND direction = 'inbound' AND status IN ('received', 'degraded')
+  ORDER BY created_at, id LIMIT ?2`;
+
+/**
+ * 只恢复新收件快照；历史无快照邮件不重新归属，也不会在用户认领后补推给新主人。
+ * 只补收妥满 REPAIR_MIN_AGE_MS 的邮件，不与收件链路自己的入队竞争。先取元数据，正文逐条再读，
  * 避免一次把多封大正文拉进内存。
  */
-export async function repairUnqueuedNotifications(env: Env, options: { limit?: number } = {}): Promise<number> {
+export async function repairUnqueuedNotifications(env: Env, options: { limit?: number; now?: number } = {}): Promise<number> {
   const limit = Math.max(1, Math.min(100, options.limit ?? 30));
-  const { results } = await env.db.prepare(`SELECT id, address, from_address, from_name, subject, verification_code,
-      verification_link, preview, created_at, notify_owner_ids
-    FROM messages INDEXED BY idx_messages_notification_outbox
-    WHERE notify_owner_ids IS NOT NULL AND notifications_queued_at IS NULL AND deleted_at IS NULL
-      AND direction = 'inbound' AND status IN ('received', 'degraded')
-    ORDER BY created_at, id LIMIT ?`).bind(limit).all<{
+  const { results } = await env.db.prepare(NOTIFICATION_REPAIR_SQL)
+    .bind((options.now ?? Date.now()) - REPAIR_MIN_AGE_MS, limit).all<{
       id: number; address: string; from_address: string; from_name: string; subject: string;
       verification_code: string; verification_link: string; preview: string; created_at: number; notify_owner_ids: string;
     }>();
@@ -207,8 +221,14 @@ export async function processNotificationJobs(
 ): Promise<NotificationProcessResult> {
   const db = createDb(env);
   const now = new Date();
+  // 邮箱转发在交给 send_email 之前才写 forward_mode='relay'：仍为空的一定没发出，标 failed（转发任务不自动重试，
+  // 用户可重新转发原邮件）；其余结果不明，标 unknown
+  const forwardNotHanded = sql`${notificationJobs.channel} = 'forward' AND ${notificationJobs.forwardMode} = ''`;
   const expireStale = db.update(notificationJobs).set({
-    status: 'unknown', lastError: '任务处理超时，投递结果未确认，请检查后手动重试', updatedAt: now,
+    status: sql`CASE WHEN ${forwardNotHanded} THEN 'failed' ELSE 'unknown' END`,
+    lastError: sql`CASE WHEN ${forwardNotHanded} THEN '转发中断，邮件未交给发信服务，可重新转发原邮件'
+      ELSE '任务处理超时，投递结果未确认，请检查后手动重试' END`,
+    updatedAt: now,
   }).where(and(eq(notificationJobs.status, 'processing'), lt(notificationJobs.updatedAt, new Date(now.getTime() - PROCESSING_LEASE_MS))));
   const result: NotificationProcessResult = { processed: 0, succeeded: 0, failed: 0, deferred: 0, skipped: 0 };
   if (options.jobIds && !options.jobIds.length) {
@@ -218,7 +238,8 @@ export async function processNotificationJobs(
   const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 8)));
   const concurrency = Math.max(1, Math.min(4, Math.floor(options.concurrency ?? 4)));
   // 过期租约标记与候选查询同一往返
-  const [, candidates] = await db.batch([expireStale, db.select({ id: notificationJobs.id }).from(notificationJobs).where(and(
+  const [, candidates] = await db.batch([expireStale, db.select({ id: notificationJobs.id, messageId: notificationJobs.messageId })
+    .from(notificationJobs).where(and(
     eq(notificationJobs.status, 'pending'), lte(notificationJobs.nextAttemptAt, now),
     inArray(notificationJobs.channel, [...MAIL_CHANNELS]),
     options.jobIds ? inArray(notificationJobs.id, options.jobIds.slice(0, 90)) : undefined,
@@ -227,12 +248,15 @@ export async function processNotificationJobs(
   const workers = await Promise.allSettled(Array.from({ length: Math.min(concurrency, candidates.length) }, async () => {
     while (index < candidates.length) {
       const candidate = candidates[index++]!;
-      // 逐条认领：轮到投递时才转为 processing，waitUntil 被截断时未开始的任务仍是 pending，由 cron 接着投递
-      const claimed = await db.update(notificationJobs).set({
+      // 逐条认领：轮到投递时才转为 processing，waitUntil 被截断时未开始的任务仍是 pending，由 cron 接着投递。
+      // 同一往返复核源邮件仍在、且不在永久删除中：入队之后才删的邮件不再推送（载荷随终态清空）
+      const [[claimed], source] = await db.batch([db.update(notificationJobs).set({
         status: 'processing', attempts: sql`${notificationJobs.attempts} + 1`,
         lastAttemptAt: new Date(), updatedAt: new Date(),
       }).where(and(eq(notificationJobs.id, candidate.id), eq(notificationJobs.status, 'pending'),
-        lte(notificationJobs.nextAttemptAt, now))).returning().get();
+        lte(notificationJobs.nextAttemptAt, now))).returning(),
+      db.select({ id: messages.id }).from(messages)
+        .where(and(eq(messages.id, candidate.messageId ?? 0), isNull(messages.purgeToken))).limit(1)]);
       if (!claimed) continue;
       result.processed += 1;
       let status: DeliveryStatus = 'succeeded';
@@ -240,7 +264,7 @@ export async function processNotificationJobs(
       let lastHttpStatus: number | null = null;
       let nextAttemptAt = new Date();
       try {
-        if (payloadPurged(claimed.payload)) {
+        if (payloadPurged(claimed.payload) || !source.length) {
           status = 'skipped';
           lastError = SOURCE_PURGED;
           result.skipped += 1;
@@ -257,7 +281,9 @@ export async function processNotificationJobs(
         lastError = error instanceof AppError ? error.message.slice(0, 300) : '通知任务处理失败';
         if (retryable && claimed.attempts < claimed.maxAttempts && claimed.channel !== 'webhook') {
           status = 'pending';
-          nextAttemptAt = new Date(Date.now() + 60_000 * 2 ** (claimed.attempts - 1));
+          // 退避按本轮内第几次算：手动重试不清零 attempts（它兼作租约版本），按累计次数会越退越久直至日期溢出
+          const round = Math.min(AUTO_ATTEMPTS, Math.max(1, claimed.attempts - (claimed.maxAttempts - AUTO_ATTEMPTS)));
+          nextAttemptAt = new Date(Date.now() + 60_000 * 2 ** (round - 1));
           result.deferred += 1;
         } else {
           status = 'failed';
@@ -323,23 +349,27 @@ export async function retryNotificationJob(env: Env, userId: number, id: number)
   // Attempts also fence the processor that owns this lease. Keep them monotonic:
   // resetting to zero lets an expired first attempt overwrite a new first attempt.
   const reset = await db.update(notificationJobs).set({
-    status: 'pending', maxAttempts: row.attempts + (row.channel === 'webhook' ? 1 : 3),
+    status: 'pending', maxAttempts: row.attempts + (row.channel === 'webhook' ? 1 : AUTO_ATTEMPTS),
     nextAttemptAt: new Date(), updatedAt: new Date(), lastError: '', lastHttpStatus: null,
   }).where(and(eq(notificationJobs.id, id), eq(notificationJobs.userId, userId),
     eq(notificationJobs.attempts, row.attempts), inArray(notificationJobs.status, ['failed', 'unknown']))).returning({ id: notificationJobs.id });
   if (!reset.length) throw new AppError('conflict', '通知任务状态已改变');
 }
 
+/** 每日清理每批删除的条数：一批删满就接着删下一批，直到清完或用完时长（deleteInBatches） */
+const CLEANUP_BATCH = 500;
+/** 保留期外的终态任务删一批（导出供 EXPLAIN 回归）。?1 创建时间上限、?2 批量 */
+export const NOTIFICATION_CLEANUP_SQL = `DELETE FROM notification_jobs WHERE id IN (SELECT id FROM notification_jobs
+  WHERE status IN ('succeeded', 'failed', 'skipped', 'unknown') AND created_at < ?1 LIMIT ?2)`;
+
+/**
+ * 每日清理保留期外的终态任务。选取与删除是同一条语句，终态与期限在删除时判断：
+ * 先读出 id 再按 id 删，会误删其间被手动重试重排为 pending 的任务。
+ */
 export async function cleanupNotificationJobs(env: Env, retentionDays = 30): Promise<number> {
-  const db = createDb(env);
-  const before = new Date(Date.now() - Math.max(1, retentionDays) * 86_400_000);
-  const stale = await db.select({ id: notificationJobs.id }).from(notificationJobs)
-    .where(and(lt(notificationJobs.createdAt, before), inArray(notificationJobs.status, ['succeeded', 'failed', 'skipped', 'unknown'])))
-    .orderBy(asc(notificationJobs.createdAt)).limit(500);
-  for (let start = 0; start < stale.length; start += 90) {
-    await db.delete(notificationJobs).where(inArray(notificationJobs.id, stale.slice(start, start + 90).map(row => row.id)));
-  }
-  return stale.length;
+  const before = Date.now() - Math.max(1, retentionDays) * 86_400_000;
+  return deleteInBatches(async () => (await env.db.prepare(NOTIFICATION_CLEANUP_SQL).bind(before, CLEANUP_BATCH).run()).meta.changes ?? 0,
+    CLEANUP_BATCH);
 }
 
 /**

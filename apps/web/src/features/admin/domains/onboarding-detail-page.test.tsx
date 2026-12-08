@@ -83,6 +83,21 @@ describe('接入详情页', () => {
     client.clear();
   });
 
+  it('待确认但快照里没有可确认的项：不会卡住，给出「立即检测」', async () => {
+    mocks.get.mockResolvedValue(task({ precheck: precheck('fp1', []) }));
+    let client = renderPage();
+    expect(await screen.findByRole('button', { name: '立即检测' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '确认并继续' })).toBeNull();
+    client.clear();
+    cleanup();
+    // 有可确认的项时只给「确认并继续」
+    mocks.get.mockResolvedValue(task());
+    client = renderPage();
+    expect(await screen.findByRole('button', { name: '确认并继续' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '立即检测' })).toBeNull();
+    client.clear();
+  });
+
   it('取消：本任务创建且未激活的 zone 才出现删除勾选（默认勾选）', async () => {
     mocks.get.mockResolvedValue(task({ mode: 'new_zone', state: 'awaiting_ns', zoneOrigin: 'created', canDeleteZone: true, precheck: null, nameServers: ['ada.ns.cloudflare.com', 'bob.ns.cloudflare.com'], dnssec: 'unknown' }));
     mocks.post.mockResolvedValue(task({ state: 'cancelled' }));

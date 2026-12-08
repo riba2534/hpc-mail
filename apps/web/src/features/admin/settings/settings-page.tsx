@@ -545,7 +545,6 @@ export function SettingsPage() {
               description="普通用户最多拥有的托管域名数，管理员不受限。0 表示不限。"
               value={draft.hosted_domains.maxPerUser}
               onChange={(v) => patch((s) => void (s.hosted_domains.maxPerUser = v))}
-              max={1000}
               suffix="个"
             />
             <NumberRow
@@ -554,7 +553,6 @@ export function SettingsPage() {
               value={draft.hosted_domains.maxPendingPerUser}
               onChange={(v) => patch((s) => void (s.hosted_domains.maxPendingPerUser = v))}
               min={1}
-              max={100}
               suffix="个"
             />
             <NumberRow
@@ -563,7 +561,6 @@ export function SettingsPage() {
               value={draft.hosted_domains.maxPendingTotal}
               onChange={(v) => patch((s) => void (s.hosted_domains.maxPendingTotal = v))}
               min={1}
-              max={1000}
               suffix="个"
             />
             <NumberRow
@@ -581,7 +578,6 @@ export function SettingsPage() {
               value={draft.hosted_domains.autoClaimLimit}
               onChange={(v) => patch((s) => void (s.hosted_domains.autoClaimLimit = v))}
               min={0}
-              max={100000}
               suffix="个"
             />
           </Section>

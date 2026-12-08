@@ -5,6 +5,7 @@ import { createApp } from '../src/app.js';
 import { createDb } from '../src/db/client.js';
 import { adminAuditLogs, hostedDomainTombstones, hostedDomains, users } from '../src/db/schema.js';
 import { signToken } from '../src/lib/jwt.js';
+import { lookupDelegation } from '../src/services/domain-check.js';
 import { syncHostedDomain } from '../src/services/hosted-domain.js';
 import { HOSTED_TOMBSTONE_RETENTION_DAYS, purgeHostedTombstones, tombstoneStatement } from '../src/services/hosted-tombstone.js';
 import { createSession } from '../src/services/session.js';
@@ -172,6 +173,37 @@ describe('托管域名墓碑', () => {
     await bury(f.domain('old'), before.id, new Date(Date.now() - (HOSTED_TOMBSTONE_RETENTION_DAYS + 1) * DAY));
     stubNetwork({ doh: { [f.domain('old')]: 'servfail' } });
     expect((await add(rival.jwt, f.domain('old'))).status).toBe(201);
+  });
+
+  it('委派查到的 NS 为空（RDAP 空列表、DoH NOERROR 但没有 NS 应答）算无法确定：有他人墓碑时仍拒绝，不跳过防接管检查', async () => {
+    const f = await fixture();
+    const before = await f.actor('before');
+    const rival = await f.actor('rival');
+    for (const name of ['empty-rdap', 'empty-doh']) await bury(f.domain(name), before.id);
+    const net = stubNetwork({
+      rdap: { [f.domain('empty-rdap')]: [] },
+      doh: { [f.domain('empty-rdap')]: [], [f.domain('empty-doh')]: [], [f.domain('empty-fresh')]: [] },
+    });
+    for (const name of ['empty-rdap', 'empty-doh']) {
+      expect(await add(rival.jwt, f.domain(name)), name).toMatchObject({ status: 409, error: { message: expect.stringContaining('暂时无法确认') } });
+    }
+    // RDAP 给出空列表时不当结论，回落到 DoH
+    expect(net.lookups).toEqual([`rdap ${f.domain('empty-rdap')}`, `doh ${f.domain('empty-rdap')}`, `rdap ${f.domain('empty-doh')}`, `doh ${f.domain('empty-doh')}`]);
+    expect(net.cf).toEqual([]);
+    // 没有墓碑时照常放行
+    expect((await add(rival.jwt, f.domain('empty-fresh'))).status).toBe(201);
+  });
+
+  it('lookupDelegation：RDAP 条目缺 ldhName、DoH 没有 NS 应答时返回 null；非空列表才是结论', async () => {
+    const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
+    let doh: unknown = { Status: 0, Answer: [] };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      return url.hostname === 'rdap.org' ? json({ nameservers: [{}, { ldhName: '' }] }) : json(doh);
+    }));
+    expect(await lookupDelegation('blank.example')).toBeNull();
+    doh = { Status: 0, Answer: [{ name: 'blank.example', type: 2, data: 'NS1.Elsewhere.example.' }] };
+    expect(await lookupDelegation('blank.example')).toEqual(['ns1.elsewhere.example']);
   });
 
   it('每日维护清除过期墓碑；迁移 0024 按审计日志回填此前删除的域名', async () => {
