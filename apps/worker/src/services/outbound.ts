@@ -58,7 +58,7 @@ import {
 } from './rate-counter.js';
 import { settleUrlFetch, urlFetchStatement } from './url-fetch-budget.js';
 import { getSettings } from './setting.js';
-import { cleanupJobStatement } from './storage-cleanup.js';
+import { cleanupJobStatement, queueCleanup } from './storage-cleanup.js';
 import { attachmentKey, getExt, sha256Hex16 } from './storage.js';
 import { assertSendBodySize, bodyBytes, storeMailBody } from './mail-body.js';
 import { forwardReceivedMail, type ForwardAttachment } from './forwarding.js';
@@ -116,13 +116,6 @@ export function attachmentDisposition(ref: { contentId?: string; disposition?: s
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
-
-/** D1 写入结果不明时也只登记清理；任务执行前检查活引用，不能直接擦除可能已提交的对象。 */
-async function queueObjectCleanup(env: Env, keys: string[]): Promise<void> {
-  if (!keys.length) return;
-  try { await createDb(env).insert(storageCleanupJobs).values(keys.map(r2Key => ({ r2Key }))).onConflictDoNothing(); }
-  catch (error) { console.error('发件对象清理登记失败:', error); }
-}
 
 /** 发送中引用对象的租约时长：清理任务不删有效租约下的对象，投递结束时释放；进程中断时到期后由 cron 回收 */
 const DELIVERY_LEASE_MS = 3600_000;
@@ -484,7 +477,7 @@ async function persistAttachments(
         disposition: attachmentsTable.disposition,
       });
   } catch (error) {
-    await queueObjectCleanup(env, uploadedKeys);
+    await queueCleanup(env, uploadedKeys);
     throw error;
   }
 }
@@ -895,7 +888,7 @@ export async function sendMail(
       } catch (markError) { console.error('未外发的发件行标记失败延迟:', markError); }
     }
     await releaseOutboundQuota(env, quotaHold).catch((cause) => console.error('未外发的发件额度退还失败:', cause));
-    if (!outbound && storedBody?.bodyR2Key) await queueObjectCleanup(env, [storedBody.bodyR2Key]);
+    if (!outbound) await queueCleanup(env, [storedBody?.bodyR2Key]);
     throw error;
   }
   const sent = outbound;
@@ -934,11 +927,10 @@ export async function sendMail(
         if (payload.text !== text || payload.html !== html) {
           const originalKey = storedBody!.bodyR2Key;
           const actualBody = await storeMailBody(env, payload.text, payload.html);
-          const updateBody = db.update(messages).set(actualBody).where(eq(messages.id, sent.id));
-          if (originalKey) await db.batch([
-            db.insert(storageCleanupJobs).values({ r2Key: originalKey }).onConflictDoNothing(), updateBody,
-          ]);
-          else await updateBody;
+          const updateBody = d1Statement(env, db.update(messages).set(actualBody).where(eq(messages.id, sent.id)));
+          // 换下来的原正文没人再引用，与改写同一事务登记清理
+          if (originalKey) await env.db.batch([updateBody, cleanupJobStatement(env, [originalKey])]);
+          else await updateBody.run();
           storedBody = actualBody;
         }
         const rawFor = await prepareOutboundMime(env, {
@@ -1016,7 +1008,7 @@ export async function sendMail(
           incoming = row && { id: Number(row.id) };
           if (!incoming) throw new Error('站内收件落库未返回 id');
         } catch (error) {
-          if (!incoming && body?.bodyR2Key) await queueObjectCleanup(env, [body.bodyR2Key]);
+          if (!incoming) await queueCleanup(env, [body?.bodyR2Key]);
           record({ address: target, status: 'failed', error: errorText(error) });
           continue;
         }

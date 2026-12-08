@@ -33,7 +33,7 @@ import {
 import { enqueueMailNotifications } from './notification-jobs.js';
 import { consumeCanaryMail } from './ops-probe.js';
 import { attachmentKey, attemptSuffix, bodyKey, getExt, putObject, sha256Hex16 } from './storage.js';
-import { referencedSql } from './storage-cleanup.js';
+import { cleanupJobStatement, queueCleanup } from './storage-cleanup.js';
 
 /** 未认领 catch-all 转发必须按稳定主体限额，不能让随机 local-part 刷新额度。 */
 const DAILY_AI_EXTRACT_LIMIT = 500;
@@ -184,22 +184,6 @@ export async function handleInbound(
     const { stage, ...fields } = trace;
     console.log(JSON.stringify({ event: 'inbound', result, ...(errorClass ? { stage, errorClass } : {}), ...fields }));
   }
-}
-
-/**
- * 本次尝试写入的对象里没被引用的登记清理（引用口径同 storage-cleanup）：落库被拒或失败、并发重复投递、
- * 附件上传期间邮件被永久删除。对象名带本次尝试的后缀，之后的投递与修复不会再写同名对象，登记后不会误删它们。
- */
-function releaseStatement(env: Env, keys: (string | null)[]): D1PreparedStatement {
-  return env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key)
-    SELECT json_each.value FROM json_each(?1) WHERE NOT ${referencedSql('json_each.value')}`)
-    .bind(JSON.stringify(keys.filter(Boolean)));
-}
-
-/** 失败路径的登记：尽力而为，D1 同样出错时只记日志（对象留在 R2），调用方照常抛出原错误 */
-async function releaseAttempt(env: Env, keys: (string | null)[]): Promise<void> {
-  try { await releaseStatement(env, keys).run(); }
-  catch (error) { console.error('入站对象登记清理失败:', error); }
 }
 
 /**
@@ -393,7 +377,7 @@ async function receiveInbound(
     ]);
   } catch (error) {
     // 两次写入可能已成功一个
-    await releaseAttempt(env, [rawR2Key, bodyKey(bodySeed)]);
+    await queueCleanup(env, [rawR2Key, bodyKey(bodySeed)]);
     throw error;
   }
   const { bodyText, bodyHtml, bodyR2Key } = stored;
@@ -422,7 +406,7 @@ async function receiveInbound(
       await env.db.batch([replacedObjectsStatement(env, duplicate.id), d1Statement(env, db.update(messages)
         .set({ bodyText, bodyHtml, bodyR2Key, rawR2Key, replyTo, notifyOwnerIds: ownerIds }).where(eq(messages.id, duplicate.id)))]);
     } catch (error) {
-      await releaseAttempt(env, [rawR2Key, bodyR2Key]);
+      await queueCleanup(env, [rawR2Key, bodyR2Key]);
       throw error;
     }
     inserted = { id: duplicate.id };
@@ -460,7 +444,7 @@ async function receiveInbound(
     const results = await env.db.batch(lookup.hostedId === null ? [insert] : [
       insert,
       ...hostedWithdrawStatements(env, { where: 'messages.ingest_key = ?', params: [ingestKey] }, lookup.hostedId, domain),
-      releaseStatement(env, [rawR2Key, bodyR2Key]),
+      cleanupJobStatement(env, [rawR2Key, bodyR2Key]),
     ]);
     if (results[1]?.results.length) {
       message.setReject('收件域名已停用');
@@ -476,7 +460,7 @@ async function receiveInbound(
       .where(eq(messages.ingestKey, ingestKey))
       .get();
     if (!raced || raced.status === 'received' || raced.status === 'degraded') {
-      await releaseAttempt(env, [rawR2Key, bodyR2Key]);
+      await queueCleanup(env, [rawR2Key, bodyR2Key]);
       if (!raced) throw error;
       return 'duplicate';
     }
@@ -516,7 +500,7 @@ async function receiveInbound(
         ({ row, att }) => putObject(env, row.r2Key, att.content, att.mimeType));
       // batch 是事务：附件行写入失败时状态切换一并回滚，邮件保持 pending
       const [, marked] = await env.db.batch([insertAttachmentsStatement(env, messageId, rows, pendingRecovery), markComplete(),
-        releaseStatement(env, attemptKeys)]);
+        cleanupJobStatement(env, attemptKeys)]);
       completed = (marked?.results.length ?? 0) > 0;
     } catch (e) {
       console.error('附件入库失败:', e);
@@ -526,14 +510,14 @@ async function receiveInbound(
         await env.db.batch([
           d1Statement(env, db.update(messages).set({ status: 'pending', errorDetail: '附件保存失败，等待投递重试恢复' })
             .where(and(eq(messages.id, messageId), eq(messages.status, 'pending')))),
-          releaseStatement(env, attemptKeys),
+          cleanupJobStatement(env, attemptKeys),
         ]);
       } catch (updateError) { console.error('附件降级状态保存失败:', updateError); }
       throw e;
     }
     trace.ms.attachments = Date.now() - attachmentsStarted;
   } else {
-    const [marked] = await env.db.batch([markComplete(), releaseStatement(env, [rawR2Key, bodyR2Key])]);
+    const [marked] = await env.db.batch([markComplete(), cleanupJobStatement(env, [rawR2Key, bodyR2Key])]);
     completed = (marked?.results.length ?? 0) > 0;
   }
   // 并发修复只有将 pending 原子转为完整状态的一方执行转发与通知。

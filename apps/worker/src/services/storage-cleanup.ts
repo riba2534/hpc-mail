@@ -10,7 +10,7 @@ export const CLEANUP_RETRY_AFTER_MS = 30 * 60_000;
  * 对象仍被引用：附件行、正文溢出、原始 .eml、90 天外链、尚未发送的上传附件（发信直接引用草稿对象）或服务端草稿的正文。
  * 每个子查询各走自己的 r2_key 索引。cleanupJobStatement 登记时用同一口径跳过仍被引用的。
  */
-export const referencedSql = (key: string) => `(EXISTS (SELECT 1 FROM attachments WHERE attachments.r2_key = ${key})
+const referencedSql = (key: string) => `(EXISTS (SELECT 1 FROM attachments WHERE attachments.r2_key = ${key})
   OR EXISTS (SELECT 1 FROM messages WHERE messages.body_r2_key = ${key})
   OR EXISTS (SELECT 1 FROM messages WHERE messages.raw_r2_key = ${key})
   OR EXISTS (SELECT 1 FROM external_attachment_links WHERE external_attachment_links.r2_key = ${key})

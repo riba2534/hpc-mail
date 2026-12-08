@@ -3,6 +3,7 @@ import { mailText } from '../lib/text.js';
 import type { Env } from '../types.js';
 import { BODY_PREVIEW_BYTES, bodyFitsInline, searchableBody, type StoredBody } from './mail-body.js';
 import { attemptSuffix, bodyKey } from './storage.js';
+import { cleanupJobStatement } from './storage-cleanup.js';
 
 /**
  * 历史正文回填（R18）：旧版本把 ≤256KB 的正文整段内联在 messages 行里，超过的在 D1 留 64KB 预览。
@@ -209,9 +210,7 @@ export async function offloadMailBodies(env: Env, now = Date.now()): Promise<num
   if (moves.length) {
     statements.push(
       // 行在搬迁期间被删除或改写、或这一行失败：对象没被引用，登记清理（清理时仍按引用复核）
-      env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key)
-        SELECT r2_key FROM delivery_object_leases WHERE token = ?1
-          AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.body_r2_key = delivery_object_leases.r2_key)`).bind(leaseToken),
+      cleanupJobStatement(env, moves.map((plan) => plan.key)),
       env.db.prepare('DELETE FROM delivery_object_leases WHERE token = ?1').bind(leaseToken),
     );
   }

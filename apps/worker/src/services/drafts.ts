@@ -37,6 +37,7 @@ import { bodyBytes, readMailBody, storeMailBody } from './mail-body.js';
 import { loadMessageSummary } from './message.js';
 import { attachmentDisposition, decodeInlineAttachments, type BytesAttachment, type Sender } from './outbound.js';
 import { deliverSend, inItemOrder, planOf, settledResult, type SendEnvironment } from './send-flow.js';
+import { cleanupJobStatement } from './storage-cleanup.js';
 import { draftKey, newDraftToken, releaseDraftStatements, releaseDrafts, reserveDraftAttachment } from './upload.js';
 import { fetchUrlAttachments, releaseUrlAttachments } from './url-attachment.js';
 import { newUrlBufferBudget, reserveUrlFetches } from './url-fetch-budget.js';
@@ -316,9 +317,7 @@ async function explainAttachmentConflict(env: Env, userId: number, draftId: numb
 
 /** 正文对象不再被草稿引用时登记清理（与改动同一个 batch，放在改动之后） */
 function bodyCleanupStatement(env: Env, key: string | null): D1PreparedStatement[] {
-  if (!key) return [];
-  return [env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key) SELECT ? WHERE NOT EXISTS
-    (SELECT 1 FROM drafts WHERE body_r2_key = ?)`).bind(key, key)];
+  return key ? [cleanupJobStatement(env, [key])] : [];
 }
 
 interface Prepared {
