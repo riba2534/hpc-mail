@@ -651,6 +651,15 @@ export async function updateMailbox(
   return fromSqlRow(updated);
 }
 
+/**
+ * 过户目标（邮箱与托管域名共用）：不能是系统保留用户（CI 冒烟账号拥有邮箱或托管域名会让部署前的冒烟账号检查失败），
+ * 只能是启用中的用户
+ */
+export function assertTransferTarget(target: Pick<typeof users.$inferSelect, 'username' | 'status'>): void {
+  if (RESERVED_USERNAMES.includes(target.username)) throw new AppError('validation_failed', '不能过户给系统保留用户');
+  if (target.status !== 'active') throw new AppError('validation_failed', '只能过户给启用中的用户');
+}
+
 /** 不经过释放/重新认领：所有权、审计及旧共享撤销在同一个 D1 事务内完成。 */
 export async function transferMailbox(
   env: Env,
@@ -665,9 +674,7 @@ export async function transferMailbox(
   if (!row) throw new AppError('not_found', '邮箱不存在');
   const target = await db.select().from(users).where(eq(users.id, req.userId)).get();
   if (!target) throw new AppError('not_found', '目标用户不存在');
-  // 系统保留用户（CI 冒烟账号）认领了邮箱会让部署前的冒烟账号检查失败
-  if (RESERVED_USERNAMES.includes(target.username)) throw new AppError('validation_failed', '不能过户给系统保留用户');
-  if (target.status !== 'active') throw new AppError('validation_failed', '只能过户给启用中的用户');
+  assertTransferTarget(target);
   const resultFor = async (box: MailboxRow, transferred: boolean, revokedShares = 0): Promise<MailboxTransferResult> => {
     const count = await db.select({ value: sql<number>`COUNT(*)` }).from(messages).where(eq(messages.address, box.address)).get();
     return { mailbox: serialize(box, Number(count?.value ?? 0), target.username),

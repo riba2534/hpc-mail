@@ -9,8 +9,8 @@ import {
   CloudflareApiError,
   cloudflareCredentials,
   createEventSubscription,
+  findEnclosingZone,
   findQueue,
-  findZone,
   listQueueSubscriptions,
   type CfEventSubscription,
   type CloudflareCredentials,
@@ -57,12 +57,9 @@ function subscriptionError(error: unknown): string {
 
 /** 系统域名可能是 zone 的子域（已验证的发信子域）：从完整域名逐级向上找账户里的 zone */
 async function resolveZoneId(creds: CloudflareCredentials, domain: string): Promise<string> {
-  const labels = domain.split('.');
-  for (let start = 0; start <= labels.length - 2; start++) {
-    const zone = await findZone(creds, labels.slice(start).join('.'));
-    if (zone) return zone.id;
-  }
-  throw new Error('找不到该域名所在的 Cloudflare zone');
+  const zone = await findEnclosingZone(creds, domain);
+  if (!zone) throw new Error('找不到该域名所在的 Cloudflare zone');
+  return zone.id;
 }
 
 async function saveRow(env: Env, target: Target, fields: { zoneId: string; subscriptionId: string | null; status: Row['status']; lastError: string }): Promise<void> {
@@ -106,6 +103,17 @@ async function releaseLease(env: Env, lease: Lease): Promise<void> {
   await env.db.prepare(`UPDATE settings SET value = json_set(value, '$.until', 0) WHERE key = ?1 AND json_extract(value, '$.token') = ?2`)
     .bind(LEASE_KEY, lease.token).run()
     .catch((error) => console.error('释放投递事件订阅租约失败:', error));
+}
+
+/** 持有租约执行 fn，结束（含抛错）时释放；最多等 waitMs，等不到租约时不执行，返回 null */
+async function withSyncLease<T>(env: Env, waitMs: number, fn: (lease: Lease) => Promise<T>): Promise<T | null> {
+  const lease = await acquireLease(env, waitMs);
+  if (!lease) return null;
+  try {
+    return await fn(lease);
+  } finally {
+    await releaseLease(env, lease);
+  }
 }
 
 /**
@@ -203,12 +211,7 @@ export async function syncDeliveryEventSubscriptions(env: Env, options: { verify
     await env.db.batch(stale.map((domain) => env.db.prepare('DELETE FROM email_event_subscriptions WHERE domain = ?').bind(domain)));
   }
   if (!due.length) return 0;
-  const lease = await acquireLease(env, options.verify ? options.leaseWaitMs ?? VERIFY_LEASE_WAIT_MS : 0);
-  if (!lease) {
-    console.warn(`投递事件订阅${options.verify ? '每日核对' : '同步'}跳过：另一个执行者正在同步`);
-    return 0;
-  }
-  try {
+  const result = await withSyncLease(env, options.verify ? options.leaseWaitMs ?? VERIFY_LEASE_WAIT_MS : 0, async (lease) => {
     let state: QueueState;
     try {
       state = await loadQueueState(creds, queue, lease);
@@ -242,9 +245,9 @@ export async function syncDeliveryEventSubscriptions(env: Env, options: { verify
         SET status = 'error', last_error = 'Cloudflare 上的订阅已不存在，等待重建', checked_at = NULL WHERE domain = ?`).bind(domain)));
     }
     return changed;
-  } finally {
-    await releaseLease(env, lease);
-  }
+  });
+  if (result === null) console.warn(`投递事件订阅${options.verify ? '每日核对' : '同步'}跳过：另一个执行者正在同步`);
+  return result ?? 0;
 }
 
 /**
@@ -261,9 +264,7 @@ export async function subscribeHostedDomainEvents(env: Env, creds: CloudflareCre
       .first<{ status: string; checked_at: number | null }>();
     // 已订阅，或失败不久（开通中的域名每 5 分钟核对一次，不必每次都重试）
     if (row?.status === 'active' || (row?.checked_at && Date.now() - Number(row.checked_at) < ERROR_RETRY_MS)) return;
-    const lease = await acquireLease(env, 0);
-    if (!lease) return;
-    try {
+    await withSyncLease(env, 0, async (lease) => {
       const target: Target = { domain, kind: 'hosted', zoneId };
       let state: QueueState;
       try {
@@ -273,9 +274,7 @@ export async function subscribeHostedDomainEvents(env: Env, creds: CloudflareCre
         return;
       }
       await ensureOne(env, creds, target, state);
-    } finally {
-      await releaseLease(env, lease);
-    }
+    });
   } catch (error) {
     console.error(`托管域名 ${domain} 投递事件订阅失败:`, error);
   }

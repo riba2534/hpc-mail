@@ -142,12 +142,17 @@ export interface CfSendingDnsStatus {
 }
 
 /**
- * 「可能不存在」：不存在的 zone 返回 403/9109（与无权限难以区分）、404/7003，或 400/1001（已被删除的 zone，
- * 2026-12 线上实测，含 Cloudflare 自动删除的已迁走 zone）。只认这几种，其他 403（Token 无权限等）一律当作失败；
+ * zone 可能不存在时的错误码：403/9109（与无权限难以区分）、404/7003，或 400/1001（已被删除的 zone，
+ * 2026-12 线上实测，含 Cloudflare 自动删除的已迁走 zone）
+ */
+export const ZONE_MISSING_CODES = [1001, 7003, 9109] as const;
+
+/**
+ * 「可能不存在」：上面这几个错误码或 404。其他 403（Token 无权限等）一律当作失败；
  * 即便如此也要再按名称列一次账户里的 zone 并做可见性自检，不凭单次报错做破坏性判断。
  */
 const maybeMissing = (error: unknown) => error instanceof CloudflareApiError
-  && (error.status === 404 || error.has(1001, 7003, 9109));
+  && (error.status === 404 || error.has(...ZONE_MISSING_CODES));
 
 /**
  * 超时、网络错误、5xx、限流，以及 2xx/3xx 但响应体解析失败或 success:false：结果不确定（请求可能已生效），
@@ -160,8 +165,11 @@ export function isTransientCloudflareError(error: unknown): boolean {
 /** 自检没通过时抛出：status 0 让调用方按结果不确定处理（保留原状态、只记 lastError） */
 const unconfirmed = (detail: string) => new CloudflareApiError(0, [], `无法确认 zone 已不存在：${detail}`);
 
-/** Cloudflare 接口限流：请求没有被处理 */
-const isThrottled = (error: unknown): error is CloudflareApiError => error instanceof CloudflareApiError && error.status === 429;
+/** Cloudflare 接口限流（429）：请求没有被处理 */
+export const isThrottled = (error: unknown): error is CloudflareApiError => error instanceof CloudflareApiError && error.status === 429;
+
+/** 用户操作遇到 Cloudflare 限流时返回的 429 */
+export const cfBusyError = (): AppError => new AppError('rate_limited', 'Cloudflare 接口繁忙，请稍后再试');
 
 /**
  * 按名称列不到之后、下「zone 不存在」结论之前，确认 Token 仍看得到账户里的 zone：优先读参照 zone（不能是被判定的这个），
@@ -191,7 +199,7 @@ export async function assertZonesVisible(creds: CloudflareCredentials, zoneId: s
  * 429 表示请求未被处理，不算结果不明。
  */
 export function isOutcomeUnknown(error: unknown): boolean {
-  return isTransientCloudflareError(error) && !(error instanceof CloudflareApiError && error.status === 429);
+  return isTransientCloudflareError(error) && !isThrottled(error);
 }
 
 async function confirmMissing(creds: CloudflareCredentials, zoneId: string, name: string, error: unknown): Promise<void> {
@@ -205,6 +213,23 @@ export async function findZone(creds: CloudflareCredentials, name: string): Prom
   const query = new URLSearchParams({ name, 'account.id': creds.accountId, per_page: '5' });
   const zones = await cf<CfZone[]>(creds, 'GET', `/zones?${query}`);
   return zones.find((zone) => zone.name === name) ?? null;
+}
+
+/** 发起一次 Cloudflare 调用的包装：调用方用它计数或在限流后停止发起；默认直接调用 */
+export type CfCall = <T>(request: () => Promise<T>) => Promise<T>;
+export const directCall: CfCall = (request) => request();
+
+/**
+ * 域名所在的 zone：先按同名找，找不到再逐级向上（系统域名可能是某个 zone 的子域，如已验证的发信子域）；
+ * 都找不到返回 null。每一级是一次按名称查找，经 call 发起
+ */
+export async function findEnclosingZone(creds: CloudflareCredentials, domain: string, call: CfCall = directCall): Promise<CfZone | null> {
+  const labels = domain.split('.');
+  for (let start = 0; start <= labels.length - 2; start++) {
+    const zone = await call(() => findZone(creds, labels.slice(start).join('.')));
+    if (zone) return zone;
+  }
+  return null;
 }
 
 export function createZone(creds: CloudflareCredentials, name: string): Promise<CfZone> {
@@ -451,17 +476,31 @@ async function listAllPages<T extends { id: string }>(
   const items = new Map<string, T>();
   for (const batch of pages) for (const item of batch ?? []) items.set(item.id, item);
   const complete = error === undefined && last <= PAGE_GUARD;
-  return { items: [...items.values()], complete, total, calls, ...(error === undefined ? {} : { error }) };
+  return { items: [...items.values()], complete, total, calls, error };
 }
 
 /** /zones 每页最多 50 个（Cloudflare 上限） */
 export const ZONE_PAGE_SIZE = 50;
 
-/** 账户中 Token 可见的全部 zone（按名称排序），数量与 Cloudflare 一致；搜索在本地进行 */
-export function listAccountZones(creds: CloudflareCredentials, opts: { status?: CfZone['status'] } = {}): Promise<CfList<CfZone>> {
-  return listAllPages<CfZone>(creds, '/zones', {
+/** CfZone 声明的字段（Record 保证与接口一致） */
+const ZONE_KEYS = Object.keys({
+  id: true, name: true, status: true, type: true, paused: true, account: true, name_servers: true, original_name_servers: true,
+  original_registrar: true, activated_on: true, created_on: true,
+} satisfies Record<keyof CfZone, true>) as (keyof CfZone)[];
+
+/** 只保留 CfZone 声明的字段：列表结果会在 isolate 内缓存，不常驻 Cloudflare 返回的完整对象 */
+function pickZone(zone: CfZone): CfZone {
+  const picked: Partial<Record<keyof CfZone, unknown>> = {};
+  for (const key of ZONE_KEYS) if (zone[key] !== undefined) picked[key] = zone[key];
+  return picked as CfZone;
+}
+
+/** 账户中 Token 可见的全部 zone（按名称排序，只含 CfZone 声明的字段），数量与 Cloudflare 一致；搜索在本地进行 */
+export async function listAccountZones(creds: CloudflareCredentials, opts: { status?: CfZone['status'] } = {}): Promise<CfList<CfZone>> {
+  const list = await listAllPages<CfZone>(creds, '/zones', {
     'account.id': creds.accountId, order: 'name', direction: 'asc', ...(opts.status ? { status: opts.status } : {}),
   }, ZONE_PAGE_SIZE);
+  return { ...list, items: list.items.map(pickZone) };
 }
 
 /** Email Routing 专用地址规则；每个域名最多 200 条，加上子域的规则，默认最多读 6 页 */

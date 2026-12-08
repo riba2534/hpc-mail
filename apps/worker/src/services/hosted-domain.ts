@@ -15,16 +15,17 @@ import { runDetached } from '../lib/http.js';
 import { logAdminAction } from './audit.js';
 import { subscribeHostedDomainEvents } from './event-subscriptions.js';
 import {
-  assertZonesVisible, CloudflareApiError, catchAllTargetsWorker, cloudflareCredentials, countZones, createSendingSubdomain, createZone, deleteSendingSubdomain,
-  deleteZone, enableRouting, findZone, getCatchAll, getRouting, getSendingDnsStatus, getZone, isCloudflareNotFound, isOutcomeUnknown,
-  isTransientCloudflareError, listSendingSubdomains, putCatchAll, repairSendingDns, requestActivationCheck, verifyToken,
-  zoneCreatedSince, zoneCreateRejection, type CfZone, type CloudflareCredentials, type ZoneDeleteGuard,
+  assertZonesVisible, catchAllTargetsWorker, cfBusyError, CloudflareApiError, cloudflareCredentials, countZones, createSendingSubdomain, createZone,
+  deleteSendingSubdomain, deleteZone, enableRouting, findZone, getCatchAll, getRouting, getSendingDnsStatus, getZone, isCloudflareNotFound,
+  isOutcomeUnknown, isThrottled, isTransientCloudflareError, listSendingSubdomains, putCatchAll, repairSendingDns, requestActivationCheck,
+  verifyToken, zoneCreatedSince, zoneCreateRejection, type CfZone, type CloudflareCredentials, type ZoneDeleteGuard,
 } from './cloudflare.js';
 import { hasDnssec } from './domain-check.js';
 import { getSystemFromAddress } from './domain.js';
 import { delegationBlock, tombstoneStatement } from './hosted-tombstone.js';
 import { onboardingActiveSql, PENDING_ZONES_TOTAL_SQL, systemDomainListedSql } from './domain-occupancy.js';
 import { sendFeishuNotification } from './feishu.js';
+import { assertTransferTarget } from './mailbox.js';
 import { purgeMatchingMessages } from './message-lifecycle.js';
 import { getUserNotifyPrefs } from './notify-prefs.js';
 import { sendPushDeerNotification } from './pushdeer.js';
@@ -85,17 +86,18 @@ export const CHECK_CF_CALLS = 4;
 /** 重新接入：zone 仍在时读 zone、请求复查后再核对一次约 6 次；zone 已删除时确认失踪（含自检）、按名称查找并重建共 5 次 */
 export const RECONNECT_CF_CALLS = 6;
 const SITE_BUSY = '当前域名操作较多，请稍后再试';
-const CF_BUSY = 'Cloudflare 接口繁忙，请稍后再试';
 
 /**
  * Cloudflare 限流（429）：请求没有被处理。巡检遇到时不吞掉继续发写请求、不推进 checked_at，
  * 原样抛出让定时任务中止本轮；用户操作经 rethrowBusy 返回 429
  */
-const isRateLimited = (error: unknown) => error instanceof CloudflareApiError && error.status === 429;
-
 function rethrowBusy(error: unknown): never {
-  throw isRateLimited(error) ? new AppError('rate_limited', CF_BUSY) : error;
+  throw isThrottled(error) ? cfBusyError() : error;
 }
+
+/** 用户操作里读 Cloudflare 失败：限流返回 429，其余为 500 */
+const cfQueryError = (error: unknown): AppError => (isThrottled(error) ? cfBusyError()
+  : new AppError('internal', `查询 Cloudflare 失败，请稍后重试：${errorText(error)}`));
 
 /** 功能可用：设置总开关打开且 Worker 配置了 Cloudflare 凭据 */
 export function hostedDomainsAvailable(env: Env, settings: Pick<Settings, 'hosted_domains'>): boolean {
@@ -323,7 +325,7 @@ function createZoneError(error: unknown): AppError {
   if (rejection) return rejection;
   if (error.has(1118)) return new AppError('rate_limited', '站长的 Cloudflare 账户暂时不能添加更多域名，请稍后再试或联系管理员');
   // 其他 429 是接口限流：请求没有被处理，不留占位
-  if (error.status === 429) return new AppError('rate_limited', CF_BUSY);
+  if (error.status === 429) return cfBusyError();
   return new AppError('internal', `Cloudflare 创建域名失败：${error.message}`);
 }
 
@@ -491,14 +493,16 @@ async function ensureMailConfig(creds: CloudflareCredentials, row: HostedRow, zo
     routingStatus: row.routingStatus, catchAllReady: row.catchAllReady,
     sendingStatus: row.sendingStatus, sendingTag: row.sendingTag, error: '',
   };
+  // 限流时原样抛出，不再发后续请求，由调用方中止并保留原状态（抛出后 out 不会返回）
   const fail = (step: string, error: unknown) => {
+    if (isThrottled(error)) throw error;
     if (!out.error) out.error = `${step}：${errorText(error)}`;
   };
   // 超时、5xx：结果不确定，保留上次核对的状态，避免一次抖动就挡住收发
   const settled = (error: unknown) => !isTransientCloudflareError(error);
   // 读失败时改走写入补齐；限流时原样抛出，不再发写请求，由调用方中止并保留原状态
   const orFallback = <T, F>(read: Promise<T>, fallback: F) => read.catch((error: unknown) => {
-    if (isRateLimited(error)) throw error;
+    if (isThrottled(error)) throw error;
     return fallback;
   });
 
@@ -509,7 +513,6 @@ async function ensureMailConfig(creds: CloudflareCredentials, row: HostedRow, zo
       out.routingStatus = routing.status ?? '';
       if (out.routingStatus !== 'ready') fail('收件路由', `Cloudflare 状态为 ${out.routingStatus || '未知'}`);
     } catch (error) {
-      if (isRateLimited(error)) throw error;
       if (settled(error)) out.routingStatus = '';
       fail('收件路由', error);
     }
@@ -521,7 +524,6 @@ async function ensureMailConfig(creds: CloudflareCredentials, row: HostedRow, zo
       || catchAllTargetsWorker(await putCatchAll(creds, zoneId), creds.workerName);
     if (!out.catchAllReady) fail('全部地址投递', '规则未指向本站 Worker');
   } catch (error) {
-    if (isRateLimited(error)) throw error;
     if (settled(error)) out.catchAllReady = false;
     fail('全部地址投递', error);
   }
@@ -543,7 +545,6 @@ async function ensureMailConfig(creds: CloudflareCredentials, row: HostedRow, zo
       fail('发信', `Cloudflare 状态为 ${status.status}${codes ? `（${codes}）` : ''}`);
     }
   } catch (error) {
-    if (isRateLimited(error)) throw error;
     // 发信接入被删除后标签失效：清掉标签，下次重新接入
     if (isCloudflareNotFound(error)) out.sendingTag = null;
     if (settled(error)) out.sendingStatus = '';
@@ -636,7 +637,7 @@ async function teardown(env: Env, creds: CloudflareCredentials, row: HostedRow):
     }
   } catch (error) {
     // 限流：没有删到，不按失败退避，留给下一轮
-    if (isRateLimited(error)) throw error;
+    if (isThrottled(error)) throw error;
     // 进入删除中时写过 updatedAt，之后的失败重试只改 lastError 与 checkedAt，所以它就是开始删除的时间
     const elapsed = Date.now() - row.updatedAt.getTime();
     const log = elapsed >= TEARDOWN_STUCK_MS ? console.error : console.warn;
@@ -822,7 +823,7 @@ async function expireReconnect(
   try {
     if (row.zoneId) await deleteZone(creds, row.zoneId, row.domain, await zoneGuard(env, row));
   } catch (error) {
-    if (isRateLimited(error)) throw error;
+    if (isThrottled(error)) throw error;
     return saveChecked(env, row.id, { lastError: `撤回到期的重新接入失败：${errorText(error)}`, checkedAt: now }, lease);
   }
   // 与其他转入 moved 的路径一样发 hosted_domain.moved 事件并提醒所有者
@@ -850,7 +851,7 @@ async function syncClaimed(env: Env, creds: CloudflareCredentials, claim: SyncCl
   try {
     zone = await getZone(creds, row.zoneId, row.domain);
   } catch (error) {
-    if (isRateLimited(error)) throw error;
+    if (isThrottled(error)) throw error;
     return saveChecked(env, row.id, { lastError: `查询 Cloudflare 失败：${errorText(error)}`, checkedAt: now }, lease);
   }
   if (!zone) return zoneGone(env, creds, claim, now, opts.ctx);
@@ -939,7 +940,7 @@ export async function syncDueHostedDomains(env: Env, limit = 10): Promise<number
       try {
         await runClaim(env, base, { row, lease: batch.lease, probes: batch.probes });
       } catch (error) {
-        if (isRateLimited(error)) {
+        if (isThrottled(error)) {
           if (!throttled) console.warn(`托管域名巡检遇到 Cloudflare 限流（#${row.id}），本轮中止，剩余域名留给下一轮`);
           throttled = true;
           return;
@@ -1012,10 +1013,7 @@ async function rebuildZone(
   const [ownerPending, totalPending] = quota.value.map((result) => Number((result.results?.[0] as { n: number } | undefined)?.n ?? 0));
   const overQuota = pendingQuotaError(cfg, isAdmin, ownerPending!, totalPending!);
   if (overQuota) throw overQuota;
-  if (found.status === 'rejected') {
-    if (isRateLimited(found.reason)) rethrowBusy(found.reason);
-    throw new AppError('internal', `查询 Cloudflare 失败，请稍后重试：${errorText(found.reason)}`);
-  }
+  if (found.status === 'rejected') throw cfQueryError(found.reason);
   zone = found.value;
   if (zone && !zoneCreatedSince(zone, missingSince)) {
     throw new AppError('conflict', '站长账户中已有同名 zone，不能接管');
@@ -1108,8 +1106,7 @@ export async function reconnectHostedDomain(env: Env, viewer: Viewer, id: number
     try {
       zone = claim.row.zoneId ? await getZone(creds, claim.row.zoneId, claim.row.domain) : null;
     } catch (error) {
-      if (isRateLimited(error)) rethrowBusy(error);
-      throw new AppError('internal', `查询 Cloudflare 失败，请稍后重试：${errorText(error)}`);
+      throw cfQueryError(error);
     }
     if (zone) {
       // NS 可能已改回：请 Cloudflare 立即复查，再按正常流程核对一次
@@ -1253,9 +1250,7 @@ export async function transferHostedDomain(
   const db = createDb(env);
   const target = await db.select().from(users).where(eq(users.id, req.userId)).get();
   if (!target) throw new AppError('not_found', '目标用户不存在');
-  // 系统保留用户（CI 冒烟账号）拥有托管域名会让部署前的冒烟账号检查失败
-  if (RESERVED_USERNAMES.includes(target.username)) throw new AppError('validation_failed', '不能过户给系统保留用户');
-  if (target.status !== 'active') throw new AppError('validation_failed', '只能过户给启用中的用户');
+  assertTransferTarget(target);
   const resultFor = async (transferred: boolean, movedMailboxes: number): Promise<HostedDomainTransferResult> => ({
     domain: (await loadViews(env, viewer, eq(hostedDomains.id, id), 1))[0] ?? null,
     previousUserId: transferred ? req.expectedOwnerId : row.userId,

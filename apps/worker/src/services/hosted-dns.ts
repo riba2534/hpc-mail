@@ -7,8 +7,8 @@ import { AppError } from '../lib/errors.js';
 import type { AuthUser, Env } from '../types.js';
 import { logAdminAction } from './audit.js';
 import {
-  CloudflareApiError, cloudflareCredentials, createDnsRecord, deleteDnsRecord, getDnsRecord, listDnsRecords, updateDnsRecord,
-  type CfDnsRecord, type CloudflareCredentials,
+  cfBusyError, CloudflareApiError, cloudflareCredentials, createDnsRecord, deleteDnsRecord, getDnsRecord, listDnsRecords,
+  updateDnsRecord, ZONE_MISSING_CODES, type CfDnsRecord, type CloudflareCredentials,
 } from './cloudflare.js';
 import { meterHostedCall, requireManage } from './hosted-domain.js';
 
@@ -69,11 +69,10 @@ function dnsError(error: unknown): AppError {
   if (!(error instanceof CloudflareApiError) || error.status === 0 || error.status >= 500 || error.status < 400) {
     return new AppError('internal', 'Cloudflare 没有返回明确结果，请刷新列表确认是否已生效');
   }
-  if (error.status === 429) return new AppError('rate_limited', 'Cloudflare 接口繁忙，请稍后再试');
+  if (error.status === 429) return cfBusyError();
   if (error.has(81053, 81054, 81056, 81057, 81058)) return new AppError('conflict', '已存在冲突的记录：同名下已有相同或不能共存的记录');
-  // 不存在的 zone 返回 403/9109、404/7003 或 400/1001（已被删除的 zone，与 cloudflare.ts 的「可能不存在」同一口径）；
-  // 凭据失效同样只能由站长处理
-  if (error.has(9109, 7003, 1001) || error.status === 401 || error.status === 403) {
+  // zone 不存在的错误码与 cloudflare.ts 的「可能不存在」同一口径（这里的 404 指记录不存在，见下）；凭据失效同样只能由站长处理
+  if (error.has(...ZONE_MISSING_CODES) || error.status === 401 || error.status === 403) {
     return new AppError('conflict', 'Cloudflare 中的域名已不可用，请联系管理员');
   }
   if (error.has(81044) || error.status === 404) return new AppError('not_found', '解析记录不存在');
