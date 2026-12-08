@@ -125,11 +125,12 @@ async function findRef(env: Env, event: DeliveryEvent, suppression: D1PreparedSt
       .bind(stripBrackets(event.messageId), event.recipient),
     // 兜底：只给 send() 没返回消息 ID 的记录用——同一发件人发给同一收件人、还没有回执的这类记录只有一条时才认定
     // （多条时无法分辨，宁可不回写）。带 ID 的记录只能按 ID 命中：事件对不上它的 ID 就不是它的回执，
-    // 多半是另一封信的对应关系还没写入，交给重试
+    // 多半是另一封信的对应关系还没写入，交给重试。对应关系在发出后才登记，晚于事件超过 MATCH_GRACE_MS 的
+    // 是事件之后才发出的信：旧信重复或迟到的回执不能落到它们头上
     env.db.prepare(`${columns} INDEXED BY idx_delivery_refs_pending_pair
-      WHERE recipient = ? AND sender = ? AND resolved_at IS NULL AND provider_message_id IS NULL AND created_at >= ?
+      WHERE recipient = ? AND sender = ? AND resolved_at IS NULL AND provider_message_id IS NULL AND created_at >= ? AND created_at <= ?
       ORDER BY id LIMIT 2`)
-      .bind(event.recipient, event.sender, event.at - 3 * 86_400_000),
+      .bind(event.recipient, event.sender, event.at - 3 * 86_400_000, event.at + MATCH_GRACE_MS),
   ];
   const results = await env.db.batch<RefRow>(statements);
   const [byProvider, byRfc, byPair] = results.slice(suppression ? 1 : 0).map((result) => result.results);
@@ -138,8 +139,9 @@ async function findRef(env: Env, event: DeliveryEvent, suppression: D1PreparedSt
   return event.type !== 'complained' && byPair?.length === 1 ? byPair[0]! : null;
 }
 
-const resolveRef = (env: Env, id: number, at: number) =>
-  env.db.prepare('UPDATE email_delivery_refs SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL').bind(at, id);
+const resolveRef = (env: Env, id: number, at: number, afterWrite = false) =>
+  env.db.prepare(`UPDATE email_delivery_refs SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL${afterWrite ? ' AND changes() = 1' : ''}`)
+    .bind(at, id);
 
 /** 回写一个发件行；并发写入用旧值做条件，冲突时重读重试 */
 async function applyToMessage(env: Env, ref: RefRow, event: DeliveryEvent, attempts: number): Promise<DeliveryEventResult> {
@@ -168,7 +170,8 @@ async function applyToMessage(env: Env, ref: RefRow, event: DeliveryEvent, attem
         WHERE id = ? AND recipient_outcomes = ? AND status = ?`)
         .bind(JSON.stringify(nextOutcomes), summary.status, summary.errorDetail,
           message.id, message.recipient_outcomes, message.status),
-      resolveRef(env, ref.id, event.at),
+      // changes() 关联紧邻的上一条：发件行被并发改过（0 行）时对应关系不标已处理，重读重试或重投时仍能按兜底条件找到它
+      resolveRef(env, ref.id, event.at, true),
     ]);
     if (!write!.meta.changes) continue;
     return 'applied';

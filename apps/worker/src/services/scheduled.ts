@@ -1,5 +1,5 @@
 import { DRAFT_ATTACHMENT_TTL_HOURS } from '@hpc-mail/shared';
-import { and, eq, exists, inArray, isNotNull, isNull, lt, notInArray, or, type SQL } from 'drizzle-orm';
+import { and, eq, exists, inArray, isNotNull, lt, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { createDb } from '../db/client.js';
 import {
   apiRateLimits,
@@ -32,8 +32,9 @@ import {
 import { FORWARD_RELAY_SCOPE, FORWARD_RELAY_USER_SCOPE } from './forwarding.js';
 import { processNotificationJobs, cleanupNotificationJobs, repairUnqueuedNotifications } from './notification-jobs.js';
 import { TRANSLATE_CHARS_SCOPE, TRANSLATE_REQUESTS_SCOPE } from './translate.js';
-import { releaseDraftStatements } from './upload.js';
+import { releaseDrafts } from './upload.js';
 import { markStaleOutbound } from './outbound-recovery.js';
+import { reclaimStaleIdempotency } from './idempotency.js';
 import { repairPendingInbound } from './inbound-repair.js';
 import { offloadMailBodies } from './body-offload.js';
 import { dispatchDueDrafts, purgeSentDrafts } from './drafts.js';
@@ -109,9 +110,14 @@ async function runRetention(env: Env): Promise<number> {
   return deleted;
 }
 
+/** 草稿附件已不被需要：没有服务端草稿引用，或引用它的草稿已删除、已发送（发送成功后回收失败、中断后判为已发送） */
+const DRAFT_ATTACHMENT_UNHELD_SQL = `(draft_id IS NULL OR NOT EXISTS
+  (SELECT 1 FROM drafts WHERE drafts.id = draft_attachments.draft_id AND drafts.status <> 'sent'))`;
+
 /**
- * 草稿附件孤儿清理：上传后未发送、超过 TTL 的草稿删行。未完成的分片上传直接 abort；已完成的对象
- * 可能已被发出（含全部失败而保留）的邮件附件直接引用，改为登记清理台账，由 processStorageCleanup 按引用判断。
+ * 草稿附件孤儿清理：上传后未发送、超过 TTL 且已不被草稿需要的附件删行（释放每人的待发送附件额度）。
+ * 未完成的分片上传直接 abort；已完成的对象可能已被发出（含全部失败而保留）的邮件附件直接引用，
+ * 改为登记清理台账，由 processStorageCleanup 按引用判断。删行时复核条件：读取之后被草稿引用的不删。
  */
 export async function runDraftAttachmentCleanup(env: Env): Promise<number> {
   const db = createDb(env);
@@ -125,7 +131,7 @@ export async function runDraftAttachmentCleanup(env: Env): Promise<number> {
     })
     .from(draftAttachments)
     // 服务端草稿引用中的附件随草稿保留（定时发送最长 30 天），草稿删除或发送时才释放
-    .where(and(lt(draftAttachments.createdAt, cutoff), isNull(draftAttachments.draftId)))
+    .where(and(lt(draftAttachments.createdAt, cutoff), sql.raw(DRAFT_ATTACHMENT_UNHELD_SQL)))
     .limit(RETENTION_BATCH)
     .all();
   if (stale.length === 0) return 0;
@@ -147,7 +153,7 @@ export async function runDraftAttachmentCleanup(env: Env): Promise<number> {
     await db.delete(draftAttachments).where(inArray(draftAttachments.id, batch));
   }
   for (const batch of chunk(released)) {
-    await env.db.batch(releaseDraftStatements(env, batch));
+    await env.db.batch(releaseDrafts(env, `id IN (${batch.map(() => '?').join(', ')}) AND ${DRAFT_ATTACHMENT_UNHELD_SQL}`, batch));
   }
   const cleaned = aborted.length + released.length;
   console.log(`草稿附件清理：删除 ${cleaned} 个过期草稿`);
@@ -221,6 +227,8 @@ async function runRegular(env: Env, report: StepReport[]): Promise<void> {
   });
   // 投递中断（Worker 被回收、结果回填失败）超过 1 小时仍 pending 的外发标为 unknown，幂等重放才有终态
   await step(report, 'outbound.stale', () => markStaleOutbound(env));
+  // 绑定发件行之前就中断的幂等占位（一定没有外发）超过 15 分钟转 failed，同 Key 重试可以收回
+  await step(report, 'idempotency.reclaim', () => reclaimStaleIdempotency(env));
   await step(report, 'claude_facts.harvest', () => harvestRecentClaudeFacts(env, Date.now() - CLAUDE_FACTS_WINDOW_MS));
   // Anthropic 收据：先采最近 1 小时的新收据，再按 id 游标回填历史（追上后跟随新行，兜住定时任务中断的时段）
   await step(report, 'claude_receipts.harvest', () => harvestRecentClaudeReceipts(env));

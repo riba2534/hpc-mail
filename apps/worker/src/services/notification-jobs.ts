@@ -207,8 +207,14 @@ export async function processNotificationJobs(
 ): Promise<NotificationProcessResult> {
   const db = createDb(env);
   const now = new Date();
+  // 邮箱转发在交给 send_email 之前才写 forward_mode='relay'：仍为空的一定没发出，标 failed（转发任务不自动重试，
+  // 用户可重新转发原邮件）；其余结果不明，标 unknown
+  const forwardNotHanded = sql`${notificationJobs.channel} = 'forward' AND ${notificationJobs.forwardMode} = ''`;
   const expireStale = db.update(notificationJobs).set({
-    status: 'unknown', lastError: '任务处理超时，投递结果未确认，请检查后手动重试', updatedAt: now,
+    status: sql`CASE WHEN ${forwardNotHanded} THEN 'failed' ELSE 'unknown' END`,
+    lastError: sql`CASE WHEN ${forwardNotHanded} THEN '转发中断，邮件未交给发信服务，可重新转发原邮件'
+      ELSE '任务处理超时，投递结果未确认，请检查后手动重试' END`,
+    updatedAt: now,
   }).where(and(eq(notificationJobs.status, 'processing'), lt(notificationJobs.updatedAt, new Date(now.getTime() - PROCESSING_LEASE_MS))));
   const result: NotificationProcessResult = { processed: 0, succeeded: 0, failed: 0, deferred: 0, skipped: 0 };
   if (options.jobIds && !options.jobIds.length) {
