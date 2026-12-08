@@ -49,6 +49,22 @@ describe('每日维护接入本期新增的清理', () => {
   });
 });
 
+describe('幂等占位回收的定时步骤', () => {
+  it('5 分钟任务把超过 15 分钟仍未绑定发件行的占位转 failed，未超时的不动', async () => {
+    const old = Date.now() - 16 * 60_000;
+    const insert = (key: string, at: number) => env.db.prepare(`INSERT INTO idempotency_records
+      (actor_type, actor_id, key, request_hash, status, updated_at, created_at) VALUES ('user', 424243, ?, 'h', 'pending', ?, ?)`)
+      .bind(key, at, at).run();
+    await insert('wiring-stale', old);
+    await insert('wiring-fresh', Date.now());
+    await runScheduled(env, false);
+    const statusOf = async (key: string) => (await env.db.prepare('SELECT status FROM idempotency_records WHERE actor_id = 424243 AND key = ?')
+      .bind(key).first<{ status: string }>())!.status;
+    expect(await statusOf('wiring-stale')).toBe('failed');
+    expect(await statusOf('wiring-fresh')).toBe('pending');
+  });
+});
+
 describe('系统域名接入的定时步骤', () => {
   it('5 分钟任务处理到期的接入任务；每日维护按 5 分钟窗口回收过期的 system_domain_cf 计数', async () => {
     clearZoneCatalogCache();

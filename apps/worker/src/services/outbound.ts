@@ -10,7 +10,7 @@ import {
   type Role,
   type SendFrom,
 } from '@hpc-mail/shared';
-import { and, eq, notInArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import { createDb, type Db } from '../db/client.js';
 import {
   attachments as attachmentsTable,
@@ -27,6 +27,7 @@ import {
 } from '../lib/email-address.js';
 import { AppError, type AppErrorHints } from '../lib/errors.js';
 import { runLimited } from '../lib/concurrency.js';
+import { d1Statement } from '../lib/d1.js';
 import { countsAsAttachment } from '../lib/attachment-rule.js';
 import {
   base64ToBytes,
@@ -51,7 +52,10 @@ import { assertHostedSendable, getRoutableDomains } from './domain.js';
 import { HOSTED_SEND_CLAIM_SQL, resolveDeliveryOwners } from './mailbox.js';
 import { loadSourceMessage } from './message.js';
 import { loadNotifyOwners } from './notify-prefs.js';
-import { bumpCounter, counterResult, counterStatement, dayWindow, minuteWindow, OUTBOUND_QUOTA_SCOPE } from './rate-counter.js';
+import {
+  andGuards, bumpCounter, counterReadStatement, counterResult, counterStatement, dayWindow, minuteWindow, OUTBOUND_QUOTA_SCOPE,
+  type CounterGuard,
+} from './rate-counter.js';
 import { settleUrlFetch, urlFetchStatement } from './url-fetch-budget.js';
 import { getSettings } from './setting.js';
 import { attachmentKey, getExt, sha256Hex16 } from './storage.js';
@@ -224,12 +228,21 @@ export function decodeInlineAttachments(
   });
 }
 
+/** 本次外发占用的日配额。回退严格沿用占用时的窗口：跨 UTC 零点时退回的仍是原来那一天，不会把次日扣成负数 */
+interface OutboundQuotaHold {
+  subject: string;
+  window: number;
+  units: number;
+}
+
 /**
  * 外发日配额：仅普通用户 + 有站外收件人时生效（admin 豁免）。
  *
  * 先原子占额度再发送，全部失败时由 releaseOutboundQuota 回退——原先是 KV 上的
  * get→判断→发送→get→put，并发请求会读到同一个旧计数全部放行，防盗号群发的唯一闸门
- * 事实上不起作用。
+ * 事实上不起作用。占用带守卫：加上本次仍不超上限才写入，超限的请求什么也不占，
+ * 不用另起一次往返回退（回退前的瞬时高计数会让同一用户并发的合法请求被误拒，回退失败还会永久占掉额度）。
+ * 返回占用记录（不计配额时为 null），回退时原样交给 releaseOutboundQuota。
  */
 async function assertOutboundQuota(
   env: Env,
@@ -237,27 +250,34 @@ async function assertOutboundQuota(
   sender: Sender,
   recipientCount: number,
   urlCount = 0,
-): Promise<void> {
+): Promise<OutboundQuotaHold | null> {
   const counted = sender.role !== 'admin' && (quota.dailyOutbound > 0 || quota.dailyRecipients > 0);
-  if (!counted && !urlCount) return;
+  if (!counted && !urlCount) return null;
   const subject = String(sender.userId);
   const window = dayWindow();
   const minute = minuteWindow(1);
-  // 外发日配额与 URL 附件的每分钟拉取额度（管理员也计）合在同一次往返里占用
+  const current = (column: 'count' | 'units') =>
+    `COALESCE((SELECT ${column} FROM rate_counters WHERE scope = ? AND subject = ? AND "window" = ?), 0)`;
+  const key = [OUTBOUND_QUOTA_SCOPE, subject, window];
+  const limits: CounterGuard[] = [
+    ...(quota.dailyOutbound > 0 ? [{ sql: `${current('count')} + 1 <= ?`, params: [...key, quota.dailyOutbound] }] : []),
+    ...(quota.dailyRecipients > 0 ? [{ sql: `${current('units')} + ? <= ?`, params: [...key, recipientCount, quota.dailyRecipients] }] : []),
+  ];
+  const guard = counted ? andGuards(...limits) : undefined;
+  // 外发日配额与 URL 附件的每分钟拉取额度（管理员也计）合在同一次往返里占用。拉取额度排在前面、带同一个守卫：
+  // 两条语句看到的是同一份占用前的外发计数，要么都占、要么都不占
   const results = await env.db.batch([
-    ...(counted ? [counterStatement(env, OUTBOUND_QUOTA_SCOPE, subject, window, 1, recipientCount)] : []),
-    ...(urlCount ? [urlFetchStatement(env, sender.userId, urlCount, minute)] : []),
+    ...(urlCount ? [urlFetchStatement(env, sender.userId, urlCount, minute, guard)] : []),
+    ...(counted ? [
+      counterStatement(env, OUTBOUND_QUOTA_SCOPE, subject, window, 1, recipientCount, guard),
+      counterReadStatement(env, OUTBOUND_QUOTA_SCOPE, subject, window),
+    ] : []),
   ]);
   if (counted) {
-    const cur = counterResult(results[0]) ?? { count: 1, units: recipientCount };
-    const overMails = quota.dailyOutbound > 0 && cur.count > quota.dailyOutbound;
-    const overRecipients = quota.dailyRecipients > 0 && cur.units > quota.dailyRecipients;
-    if (overMails || overRecipients) {
-      // 拒绝的这次不该占额度：外发配额与同批占的 URL 拉取额度（还没拉取）一起回退，仍是一次往返
-      await env.db.batch([
-        counterStatement(env, OUTBOUND_QUOTA_SCOPE, subject, window, -1, -recipientCount),
-        ...(urlCount ? [urlFetchStatement(env, sender.userId, -urlCount, minute)] : []),
-      ]);
+    const offset = urlCount ? 1 : 0;
+    if (!counterResult(results[offset])) {
+      const cur = counterResult(results[offset + 1]) ?? { count: 0, units: 0 };
+      const overMails = quota.dailyOutbound > 0 && cur.count + 1 > quota.dailyOutbound;
       throw new AppError(
         'rate_limited',
         overMails
@@ -266,13 +286,15 @@ async function assertOutboundQuota(
       );
     }
   }
+  const hold = counted ? { subject, window, units: recipientCount } : null;
   if (urlCount) {
-    try { await settleUrlFetch(env, sender.userId, urlCount, minute, results[counted ? 1 : 0]); }
+    try { await settleUrlFetch(env, sender.userId, urlCount, minute, results[0]); }
     catch (error) {
-      if (counted) await bumpCounter(env, OUTBOUND_QUOTA_SCOPE, subject, window, -1, -recipientCount);
+      if (hold) await releaseOutboundQuota(env, hold);
       throw error;
     }
   }
+  return hold;
 }
 
 /**
@@ -284,16 +306,10 @@ export interface LateAttachments {
   load(budgetBytes: number): Promise<DecodedAttachment[]>;
 }
 
-/** 全部收件人都失败时把已占的额度还回去（不烧信誉的原有语义） */
-async function releaseOutboundQuota(
-  env: Env,
-  quota: { dailyOutbound: number; dailyRecipients: number },
-  sender: Sender,
-  recipientCount: number,
-): Promise<void> {
-  if (sender.role === 'admin') return;
-  if (quota.dailyOutbound === 0 && quota.dailyRecipients === 0) return;
-  await bumpCounter(env, OUTBOUND_QUOTA_SCOPE, String(sender.userId), dayWindow(), -1, -recipientCount);
+/** 全部收件人都失败时把已占的额度还回去（不烧信誉的原有语义）；按占用时的窗口退回 */
+async function releaseOutboundQuota(env: Env, hold: OutboundQuotaHold | null): Promise<void> {
+  if (!hold) return;
+  await bumpCounter(env, OUTBOUND_QUOTA_SCOPE, hold.subject, hold.window, -1, -hold.units);
 }
 
 const FORBIDDEN_SENDER: AppErrorHints = {
@@ -587,7 +603,14 @@ function summarize(
   };
 }
 
-/** 校验并构造回复线程头（回复的原邮件须对发件人可见，同详情口径，不存在与不可见同为 source_unavailable） */
+const headerTokenFits = (token: string) => new TextEncoder().encode(token).byteLength <= MAX_HEADER_TOKEN_BYTES;
+
+/**
+ * 校验并构造回复线程头（回复的原邮件须对发件人可见，同详情口径，不存在与不可见同为 source_unavailable）。
+ * 原信的 Message-ID 与 References 由外部发件方决定、历史邮件入库时没有清洗：Message-ID 含空白或控制字符、
+ * 超过邮件头单个片段上限时不建线程头（同原信没有 Message-ID），References 只保留能写进邮件头的片段，
+ * 回复照常发出，不再稳定失败
+ */
 async function resolveReply(
   env: Env,
   sender: Sender,
@@ -597,10 +620,11 @@ async function resolveReply(
   if (!replyToMessageId) return { reply: null, inReplyTo: null, references: '' };
   const orig = verified?.id === replyToMessageId
     ? verified : await loadSourceMessage(env, sender, replyToMessageId, '回复的原邮件不存在或不可见', 'reply');
-  if (!orig.messageId) return { reply: null, inReplyTo: null, references: '' };
+  if (!orig.messageId || /[\s\x00-\x1f\x7f]/.test(orig.messageId) || !headerTokenFits(orig.messageId)) {
+    return { reply: null, inReplyTo: null, references: '' };
+  }
   const references = [...new Set([orig.references, orig.inReplyTo, orig.messageId]
-    .filter(Boolean).flatMap(value => value!.match(/<[^<>\s]+>/g) ?? []))].join(' ');
-  assertNoHeaderInjection(orig.messageId);
+    .filter(Boolean).flatMap(value => value!.match(/<[^<>\s\x00-\x1f\x7f]+>/g) ?? []))].filter(headerTokenFits).join(' ');
   return { reply: { inReplyTo: orig.messageId, references }, inReplyTo: orig.messageId, references };
 }
 
@@ -828,7 +852,8 @@ export async function sendMail(
   // 抑制名单按发件域名生效，只拦站外收件人；全部收件人都被抑制时不建发件行、不占配额
   const suppressed = suppressedFor(suppressionRows.filter(row => externalTargets.includes(row.address)), from.domain);
   if (suppressed.size && suppressed.size === uniqueTargets.length) throw recipientSuppressedError([...suppressed.values()]);
-  await assertOutboundQuota(env, settings.quota, sender, uniqueTargets.length, late?.count ?? 0);
+  // 被抑制的收件人不会投递，不占收件人额度
+  const quotaHold = await assertOutboundQuota(env, settings.quota, sender, uniqueTargets.length - suppressed.size, late?.count ?? 0);
   if (late) {
     // URL 附件在发件授权与配额都通过之后才拉取：无权的发件人、超额的请求不会让服务端去抓外部地址
     try {
@@ -837,7 +862,7 @@ export async function sendMail(
       if (totalAttachmentBytes > MAX_ATTACHMENT_TOTAL_BYTES) throw new AppError('payload_too_large', '附件合计超过大小上限');
       size = bodyBytes(text, html) + totalAttachmentBytes;
     } catch (error) {
-      await releaseOutboundQuota(env, settings.quota, sender, uniqueTargets.length)
+      await releaseOutboundQuota(env, quotaHold)
         .catch((cause) => console.error('URL 附件拉取失败后的外发配额退还失败:', cause));
       throw error;
     }
@@ -868,7 +893,7 @@ export async function sendMail(
           .where(and(eq(messages.id, outbound.id), eq(messages.status, 'pending')));
       } catch (markError) { console.error('未外发的发件行标记失败延迟:', markError); }
     }
-    await releaseOutboundQuota(env, settings.quota, sender, uniqueTargets.length);
+    await releaseOutboundQuota(env, quotaHold).catch((cause) => console.error('未外发的发件额度退还失败:', cause));
     if (!outbound && storedBody?.bodyR2Key) await queueObjectCleanup(env, [storedBody.bodyR2Key]);
     throw error;
   }
@@ -1021,13 +1046,18 @@ export async function sendMail(
     // 发件行最终结果与幂等记录的响应同一事务写入：重放拿到的就是这次返回的结果。增量写入排空后再写
     const persistFinal = async () => {
       try {
-        const updateRow = db.update(messages).set({ status, errorDetail, recipientOutcomes: outcomes }).where(eq(messages.id, sent.id));
+        // 只写还没有最终结果的行（pending，或回填迟迟不成功被 cron 标的 unknown），且逐收件人结果里还没有投递回执：
+        // 「已提交但调用报错」后的重试不能把已经到达的回执（送达、退信）覆盖回发送时的结果
+        const updateRow = db.update(messages).set({ status, errorDetail, recipientOutcomes: outcomes })
+          .where(and(eq(messages.id, sent.id), inArray(messages.status, ['pending', 'unknown']),
+            sql`instr(${messages.recipientOutcomes}, '"eventAt":') = 0`));
         // 投递回执的对应关系与最终结果同一事务写入：回执查到对应关系时发件行一定已是终态
-        const refs = sentRefs.length && deliveryEventsQueue(env) ? deliveryRefInserts(db, {
+        const refs = sentRefs.length && deliveryEventsQueue(env) ? deliveryRefInserts(env, {
           kind: 'message', messageId: sent.id, sender: from.address, rfcMessageId: outgoingMessageId, targets: sentRefs,
         }) : [];
         if (handle || refs.length) {
-          await db.batch([updateRow, ...(handle ? [completeIdempotentStatement(db, handle, summary)] : []), ...refs]);
+          await env.db.batch([d1Statement(env, updateRow),
+            ...(handle ? [d1Statement(env, completeIdempotentStatement(db, handle, summary))] : []), ...refs]);
         } else await updateRow;
         return true;
       } catch (error) {
@@ -1048,7 +1078,7 @@ export async function sendMail(
     }
     if (status === 'failed') {
       // 全部明确失败才退还配额；结果不明的可能已经发出
-      try { await releaseOutboundQuota(env, settings.quota, sender, uniqueTargets.length); }
+      try { await releaseOutboundQuota(env, quotaHold); }
       catch (error) { console.error('外发配额退还失败:', error); }
     } else if (internalDeliveries.length) {
       ctx.waitUntil(notifyInternalDeliveries());

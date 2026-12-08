@@ -246,6 +246,13 @@
       "when": 1795420800006,
       "tag": "0035_hosted_domain_pending_since",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1795420800007,
+      "tag": "0036_draft_schedule_attempt_base",
+      "breakpoints": true
     }
   ]
 }

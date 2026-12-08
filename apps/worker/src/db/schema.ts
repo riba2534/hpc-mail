@@ -702,6 +702,8 @@ export const drafts = sqliteTable(
     origin: text('origin').notNull().default(''),
     /** 发送次数（每次发送占用一个新的幂等键 = 该值） */
     attempt: integer('attempt').notNull().default(0),
+    /** 本次安排定时时的 attempt：定时重试次数按 attempt - 该值计，每次安排重新起算（attempt 本身单调递增，不清零） */
+    scheduleAttemptBase: integer('schedule_attempt_base').notNull().default(0),
     /** sending 状态的开始时间（租约）；超时由定时任务按幂等记录判定结果 */
     claimedAt: integer('claimed_at', { mode: 'timestamp_ms' }),
     /** 发送后对应的发件行 */
