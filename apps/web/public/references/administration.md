@@ -303,7 +303,7 @@ jq --arg zone "$HPC_ZONE_ID" '{mode:"existing_zone",zoneId:$zone,fingerprint:.da
 - 任意读取失败都是阻断项，不会当作「不存在」去写入；不自动回滚，不关闭 Routing、不删除发信子域，只有取消时可删除本任务新建且从未激活的 zone。
 - 系统域名、用户托管域名与进行中的接入任务三方同名互斥；`new_zone` 新建的待激活 zone 与托管域名一起计入 `hosted_domains.maxPendingTotal`。
 - 接入完成前到达的来信按「未认领」收下。之后从系统域名列表移除不会停止 Cloudflare 的收件路由。
-- Cloudflare 调用另有额度：每 5 分钟 120 次；超出或 Cloudflare 返回 429 后的退避期内，这些接口返回 429 `rate_limited`。
+- Cloudflare 调用另有额度：预检、接入与就绪摘要共用每 5 分钟 120 次；账户 zone 全量列表单独计每 5 分钟 300 次（每 50 个 zone 一次）。就绪摘要额度用完时 zone 显示为未检查；列表额度用完或 Cloudflare 返回 429 后的退避期内，这些接口返回 429 `rate_limited`。
 - 审计 action：`system_domain.create`、`.confirm`、`.cancel`、`.complete`、`.zone_delete`、`.fail`、`.hide`、`.unhide`。
 
 ## Key 与管理审计

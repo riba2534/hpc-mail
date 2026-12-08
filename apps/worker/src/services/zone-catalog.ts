@@ -68,11 +68,11 @@ export const READINESS_CF_CALLS_CEILING = 100;
 /** 接入任务、预检与就绪摘要共用的额度 subject */
 const CF_SUBJECT = 'all';
 /**
- * 账户 zone 列表单独计的额度（同 scope、subject 'zones'）：每 5 分钟 600 次，约为 Token 每 5 分钟 1200 次的一半。
- * 大账户一次全量列表要上百页，不能挤占接入任务的 120 次
+ * 账户 zone 列表单独计的额度（同 scope、subject 'zones'）：每 5 分钟 300 次（一次可取约 1.5 万个 zone）。
+ * 大账户一次全量列表要上百页，不能挤占接入任务的 120 次；与接入 120 次、托管 DNS 全站 750 次合计不超过 Token 每 5 分钟 1200 次
  */
 export const ZONE_LIST_CF_SUBJECT = 'zones';
-export const MAX_ZONE_LIST_CF_CALLS = 600;
+export const MAX_ZONE_LIST_CF_CALLS = 300;
 /** 全局退避（settings 行 cf_backoff，{"until": 毫秒}，不进 SETTING_SCHEMAS）：收到 429 后至少停 5 分钟 */
 const MIN_BACKOFF_SECONDS = 300;
 const BACKOFF_UNTIL_SQL = "COALESCE((SELECT json_extract(value, '$.until') FROM settings WHERE key = 'cf_backoff'), 0)";

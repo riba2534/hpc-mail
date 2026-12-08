@@ -86,7 +86,7 @@ describe('账户 zone 列表不设上限，与 Cloudflare 一致', () => {
     });
     const admin = await actor('zu-admin');
     await zones(admin.jwt);
-    // 下一个窗口（清掉本窗口计数）：按记下的总数要预占 2000 次，截到 600 后仍能发出请求
+    // 下一个窗口（清掉本窗口计数）：按记下的总数要预占 2000 次，截到上限后仍能发出请求
     await env.db.prepare(`DELETE FROM rate_counters WHERE scope = ?`).bind(SYSTEM_DOMAIN_CF_SCOPE).run();
     expect((await call('GET', `${BASE}/zones?refresh=1`, admin.jwt)).status).toBe(200);
     expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, ZONE_LIST_CF_SUBJECT, cfWindow())).count).toBe(MAX_ZONE_LIST_CF_CALLS);
