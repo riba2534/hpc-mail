@@ -21,16 +21,18 @@ import {
   type Role,
   type StoredDraftContent,
 } from '@hpc-mail/shared';
-import { and, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, exists, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { createDb } from '../db/client.js';
 import { apiKeys, draftAttachments, drafts, idempotencyRecords, messages } from '../db/schema.js';
 import { runLimited } from '../lib/concurrency.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { AppError } from '../lib/errors.js';
+import { d1Statement } from '../lib/d1.js';
 import { decodeCursor, toPage } from '../lib/pagination.js';
 import { mailText } from '../lib/text.js';
 import type { Env, ExecCtx } from '../types.js';
 import { normalizeIdempotencyKey, type IdempotencyActor } from './idempotency.js';
+import type { CounterGuard } from './rate-counter.js';
 import { bodyBytes, readMailBody, storeMailBody } from './mail-body.js';
 import { loadMessageSummary } from './message.js';
 import { attachmentDisposition, decodeInlineAttachments, type BytesAttachment, type Sender } from './outbound.js';
@@ -69,7 +71,7 @@ export interface DraftActor {
 /** 保存草稿时的请求环境：附件下载链接的 origin，URL 附件不能指向的本站主机 */
 export type DraftRequestEnv = Pick<SendEnvironment, 'origin' | 'selfHosts' | 'urlBuffer'>;
 
-/** 定时发送因 5xx 且确认未外发时最多尝试几次，之后标 failed */
+/** 定时发送因 5xx 且确认未外发时最多尝试几次，之后标 failed；按本次安排计（attempt - schedule_attempt_base） */
 const MAX_SCHEDULED_ATTEMPTS = 3;
 /** sending 超过这么久仍未结束视为中断，由定时任务按幂等记录判定结果 */
 export const DRAFT_SENDING_LEASE_MS = 15 * 60 * 1000;
@@ -274,19 +276,42 @@ async function materialize(
   }
 }
 
+const uniqueTokens = (refs: AttachmentTokenRef[]) => [...new Set(refs.map((ref) => ref.token))];
+const placeholders = (values: unknown[]) => values.map(() => '?').join(', ');
+
+/** 本次引用的上传附件全部属于本人、已上传完成、没有被别的草稿占用（draftId 为 null 时是新建，只认没被占用的） */
+function attachmentsAvailable(userId: number, draftId: number | null, tokens: string[]): CounterGuard {
+  if (!tokens.length) return { sql: '1', params: [] };
+  return {
+    sql: `(SELECT COUNT(*) FROM draft_attachments WHERE user_id = ? AND status = 'ready'
+      AND (draft_id IS NULL${draftId === null ? '' : ' OR draft_id = ?'}) AND token IN (${placeholders(tokens)})) = ?`,
+    params: [userId, ...(draftId === null ? [] : [draftId]), ...tokens, tokens.length],
+  };
+}
+
 /**
- * 写上附件引用、释放被替换掉的旧附件（同一个 batch）。被释放的行登记对象清理后删除，
- * 对象若已被发出的邮件引用，清理任务会按引用保留。
+ * 修改草稿时替换附件引用的语句：释放被替换掉的旧附件、写上新引用，放在改草稿行之前、同一个 batch。
+ * 每条都带同一个前置条件——草稿仍是读到的版本且可编辑、新引用的附件都可用。batch 是事务，前面的释放与绑定
+ * 不改变这个条件的取值，所以几条语句要么都生效、要么都落空：并发抢同一个上传的另一份草稿、迟到的旧请求，
+ * 都不会只生效一半（删掉新版本刚绑定的附件）。紧随其后的草稿行更新按 changes() 核对绑定行数，与它们同进退。
+ * 被释放的行登记对象清理后删除，对象若已被发出的邮件引用，清理任务会按引用保留。
  */
-function attachmentRefStatements(env: Env, userId: number, draftId: number, tokens: string[]): D1PreparedStatement[] {
-  const unique = [...new Set(tokens)];
-  const keep = unique.length ? `AND token NOT IN (${unique.map(() => '?').join(', ')})` : '';
-  const stale = `user_id = ? AND draft_id = ? ${keep}`;
+function attachmentRefStatements(env: Env, userId: number, draftId: number, version: number, tokens: string[]): D1PreparedStatement[] {
+  const available = attachmentsAvailable(userId, draftId, tokens);
+  const guard = `EXISTS (SELECT 1 FROM drafts WHERE id = ? AND user_id = ? AND version = ?
+    AND status IN (${EDITABLE.map((status) => `'${status}'`).join(', ')})) AND ${available.sql}`;
+  const guardParams = [draftId, userId, version, ...available.params];
+  const stale = `user_id = ? AND draft_id = ? ${tokens.length ? `AND token NOT IN (${placeholders(tokens)})` : ''} AND ${guard}`;
   return [
-    ...releaseDrafts(env, stale, [userId, draftId, ...unique]),
-    ...(unique.length ? [env.db.prepare(`UPDATE draft_attachments SET draft_id = ? WHERE user_id = ? AND (draft_id IS NULL OR draft_id = ?)
-      AND token IN (${unique.map(() => '?').join(', ')})`).bind(draftId, userId, draftId, ...unique)] : []),
+    ...releaseDrafts(env, stale, [userId, draftId, ...tokens, ...guardParams]),
+    ...(tokens.length ? [env.db.prepare(`UPDATE draft_attachments SET draft_id = ? WHERE user_id = ? AND (draft_id IS NULL OR draft_id = ?)
+      AND token IN (${placeholders(tokens)}) AND ${guard}`).bind(draftId, userId, draftId, ...tokens, ...guardParams)] : []),
   ];
+}
+
+/** 保存没有生效时说明原因：附件被别的草稿占用、已删除或未上传完成时抛出具体的附件错误 */
+async function explainAttachmentConflict(env: Env, userId: number, draftId: number | null, refs: AttachmentTokenRef[]): Promise<void> {
+  await usableTokenBytes(env, userId, refs, draftId);
 }
 
 /** 正文对象不再被草稿引用时登记清理（与改动同一个 batch，放在改动之后） */
@@ -402,21 +427,32 @@ export async function createDraft(
   const prepared = await prepare(env, actor.userId, null, { content: EMPTY_CONTENT, text: '', html: '' }, input, Boolean(sendAt), request);
   const body = prepared.body ?? { bodyText: '', bodyHtml: '', bodyR2Key: null, preview: '' };
   const now = Date.now();
+  const tokens = uniqueTokens(prepared.content.attachmentTokens);
+  const available = attachmentsAvailable(actor.userId, null, tokens);
   let id: number;
   try {
-    // 草稿数上限与插入同一条语句判断，并发创建也不会超；安排定时时同时记下所有者当前的 auth_version
-    const inserted = await env.db.prepare(`INSERT INTO drafts (user_id, status, content, body_text, body_html, body_r2_key, preview,
-        send_at, created_via, api_key_id, scheduled_by_key_id, scheduled_auth_version, origin, idempotency_key, request_hash,
-        created_at, updated_at)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN (SELECT auth_version FROM users WHERE id = ?) END, ?, ?, ?, ?, ?
-      WHERE (SELECT COUNT(*) FROM drafts WHERE user_id = ? AND status <> 'sent') < ?
-      RETURNING id`).bind(
-      actor.userId, sendAt ? 'scheduled' : 'draft', JSON.stringify(prepared.content), body.bodyText, body.bodyHtml, body.bodyR2Key,
-      body.preview, sendAt ? sendAt.getTime() : null, actor.via, actor.apiKeyId,
-      sendAt ? actor.apiKeyId : null, sendAt ? 1 : 0, actor.userId, request.origin, storedKey, requestHash, now, now,
-      actor.userId, MAX_DRAFTS_PER_USER,
-    ).first<{ id: number }>();
+    // 草稿数上限与插入同一条语句判断，并发创建也不会超；安排定时时同时记下所有者当前的 auth_version。
+    // 附件引用与插入同一个 batch：插入的条件里核对附件都可用，绑定语句按 changes() 只在插入成功时生效，
+    // 绑定到的就是刚插入的行（事务内本人 id 最大的草稿）。两份草稿并发抢同一个上传时只有一份能建成
+    const [insertResult] = await env.db.batch<{ id: number }>([
+      env.db.prepare(`INSERT INTO drafts (user_id, status, content, body_text, body_html, body_r2_key, preview,
+          send_at, created_via, api_key_id, scheduled_by_key_id, scheduled_auth_version, origin, idempotency_key, request_hash,
+          created_at, updated_at)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN (SELECT auth_version FROM users WHERE id = ?) END, ?, ?, ?, ?, ?
+        WHERE (SELECT COUNT(*) FROM drafts WHERE user_id = ? AND status <> 'sent') < ? AND ${available.sql}
+        RETURNING id`).bind(
+        actor.userId, sendAt ? 'scheduled' : 'draft', JSON.stringify(prepared.content), body.bodyText, body.bodyHtml, body.bodyR2Key,
+        body.preview, sendAt ? sendAt.getTime() : null, actor.via, actor.apiKeyId,
+        sendAt ? actor.apiKeyId : null, sendAt ? 1 : 0, actor.userId, request.origin, storedKey, requestHash, now, now,
+        actor.userId, MAX_DRAFTS_PER_USER, ...available.params,
+      ),
+      ...(tokens.length ? [env.db.prepare(`UPDATE draft_attachments SET draft_id = (SELECT MAX(id) FROM drafts WHERE user_id = ?)
+        WHERE user_id = ? AND draft_id IS NULL AND token IN (${placeholders(tokens)}) AND changes() = 1`)
+        .bind(actor.userId, actor.userId, ...tokens)] : []),
+    ]);
+    const inserted = insertResult?.results[0];
     if (!inserted) {
+      await explainAttachmentConflict(env, actor.userId, null, prepared.content.attachmentTokens);
       throw new AppError('draft_limit_reached', `未发送的草稿最多 ${MAX_DRAFTS_PER_USER} 份`);
     }
     id = inserted.id;
@@ -428,9 +464,6 @@ export async function createDraft(
       if (replay) return { draft: replay, replayed: true };
     }
     throw error;
-  }
-  if (prepared.content.attachmentTokens.length) {
-    await env.db.batch(attachmentRefStatements(env, actor.userId, id, prepared.content.attachmentTokens.map((ref) => ref.token)));
   }
   return { draft: await getDraft(env, { userId: actor.userId }, id), replayed: false };
 }
@@ -458,6 +491,7 @@ export async function updateDraft(
   const prepared = await prepare(env, actor.userId, id, { content: row.content, text: current.bodyText, html: current.bodyHtml },
     input, status === 'scheduled', request);
   const db = createDb(env);
+  const tokens = prepared.replacesAttachments ? uniqueTokens(prepared.content.attachmentTokens) : [];
   const update = db.update(drafts).set({
     status,
     content: prepared.content,
@@ -465,7 +499,8 @@ export async function updateDraft(
     version: sql`${drafts.version} + 1`,
     updatedAt: new Date(),
     origin: request.origin,
-    ...(sendAt !== undefined ? { sendAt, errorDetail: '' } : {}),
+    // 每次安排（含重新安排）从这一次起算定时重试次数，不与之前的发送失败累计
+    ...(sendAt !== undefined ? { sendAt, errorDetail: '', scheduleAttemptBase: sql`${drafts.attempt}` } : {}),
     // 安排者记的是最后一个写入者（安排或改写内容都算）与当时的账户安全版本：到点按它复核，别的 Key 改写后，
     // 到点复核的就是改写者，不会沿用原安排者的权限。定时失败（failed，send_at 仍在）的草稿同样如此：
     // 之后立即发送中断时会按定时规则重排，到点复核的必须是改写它的人
@@ -473,26 +508,29 @@ export async function updateDraft(
       scheduledByKeyId: actor.apiKeyId,
       scheduledAuthVersion: sql`(select auth_version from users where id = ${actor.userId})`,
     }),
-  }).where(and(eq(drafts.id, id), eq(drafts.userId, actor.userId), eq(drafts.version, row.version), inArray(drafts.status, EDITABLE)))
+  }).where(and(eq(drafts.id, id), eq(drafts.userId, actor.userId), eq(drafts.version, row.version), inArray(drafts.status, EDITABLE),
+    // 紧邻的上一条是附件绑定：绑定行数不足说明前置条件不成立（附件被占用或已不可用），整批都没有生效
+    tokens.length ? sql`changes() = ${tokens.length}` : undefined))
     .returning({ id: drafts.id });
-  let updated: { id: number }[];
+  // 释放旧附件、绑定新附件、改草稿行、登记旧正文清理同一个事务：旧正文只在草稿行确实换掉后才登记
+  const refs = prepared.replacesAttachments ? attachmentRefStatements(env, actor.userId, id, row.version, tokens) : [];
+  let updated: boolean;
   try {
-    [updated] = await db.batch([update]);
+    const results = await env.db.batch([...refs, d1Statement(env, update), ...(prepared.body ? bodyCleanupStatement(env, row.bodyR2Key) : [])]);
+    updated = Boolean(results[refs.length]?.results.length);
   } catch (error) {
     await discardPrepared(env, actor.userId, prepared);
     throw error;
   }
-  if (!updated.length) {
+  if (!updated) {
     await discardPrepared(env, actor.userId, prepared);
     const latest = await db.select({ status: drafts.status, version: drafts.version }).from(drafts).where(eq(drafts.id, id)).get();
     if (!latest) throw notFound();
+    if (latest.version === row.version && EDITABLE.includes(latest.status)) {
+      await explainAttachmentConflict(env, actor.userId, id, prepared.content.attachmentTokens);
+    }
     throw stateConflict(latest, conflictMessage(latest, '修改'));
   }
-  const followUps = [
-    ...(prepared.replacesAttachments ? attachmentRefStatements(env, actor.userId, id, prepared.content.attachmentTokens.map((ref) => ref.token)) : []),
-    ...(prepared.body ? bodyCleanupStatement(env, row.bodyR2Key) : []),
-  ];
-  if (followUps.length) await env.db.batch(followUps);
   return getDraft(env, owner, id);
 }
 
@@ -524,6 +562,8 @@ interface SendOutcome {
   status: DraftStatus;
   messageId: number | null;
   errorDetail: string;
+  /** 立即发送失败、草稿回到定时：这一轮不计入定时重试次数 */
+  rebase?: boolean;
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -542,9 +582,12 @@ async function failureOutcome(env: Env, row: DraftRow, error: unknown, mode: Sen
     return { status: 'sent', messageId, errorDetail: `发送结果待确认，以发件记录为准：${detail}` };
   }
   const clientError = error instanceof AppError && error.status < 500;
-  if (mode === 'now') return { status: previous, messageId: null, errorDetail: detail };
-  // 没安排过定时的立即发送中断后（租约恢复走 scheduled 规则）不自动重发，交给用户决定
-  if (!clientError && row.sendAt && row.attempt < MAX_SCHEDULED_ATTEMPTS) return { status: 'scheduled', messageId: null, errorDetail: detail };
+  if (mode === 'now') return { status: previous, messageId: null, errorDetail: detail, rebase: previous === 'scheduled' };
+  // 没安排过定时的立即发送中断后（租约恢复走 scheduled 规则）不自动重发，交给用户决定。
+  // 重试次数从本次安排起算：安排之前（立即发送失败、上一次安排）的尝试不算
+  if (!clientError && row.sendAt && row.attempt - row.scheduleAttemptBase < MAX_SCHEDULED_ATTEMPTS) {
+    return { status: 'scheduled', messageId: null, errorDetail: detail };
+  }
   return { status: 'failed', messageId: null, errorDetail: detail };
 }
 
@@ -554,6 +597,7 @@ async function settle(env: Env, row: Pick<DraftRow, 'id' | 'attempt'>, outcome: 
   await createDb(env).update(drafts).set({
     status: outcome.status, messageId: outcome.messageId, errorDetail: outcome.errorDetail, claimedAt: null,
     version: sql`${drafts.version} + 1`, updatedAt: now, ...(outcome.status === 'sent' ? { sentAt: now } : {}),
+    ...(outcome.rebase ? { scheduleAttemptBase: row.attempt } : {}),
   }).where(and(eq(drafts.id, row.id), eq(drafts.status, 'sending'), eq(drafts.attempt, row.attempt)));
 }
 
@@ -586,8 +630,9 @@ async function performSend(
     summary = await deliverSend(se, { type: 'draft', id: row.id }, sender, String(row.attempt),
       sendRequestFingerprint(req), async () => ({ ...planOf(req), draftId: row.id }));
   } catch (error) {
-    const outcome = await failureOutcome(env, row, error, mode, previous);
-    await settle(env, row, outcome).catch((cause) => console.error('草稿发送结果写回失败:', cause));
+    // 判定或写回本身出错时草稿留在 sending，租约到期后由定时任务按幂等记录恢复；抛给调用方的始终是原始错误
+    try { await settle(env, row, await failureOutcome(env, row, error, mode, previous)); }
+    catch (cause) { console.error('草稿发送结果写回失败:', cause); }
     if (mode === 'now') throw error;
     console.error(JSON.stringify({ event: 'draft_send_failed', draftId: row.id, attempt: row.attempt, message: errorText(error) }));
     return null;
@@ -695,12 +740,16 @@ function schedulerRole(ownerRole: Role, key: SchedulerKey | undefined): Role {
 
 /**
  * sending 租约到期：先把这一轮的幂等记录在「pending 且未绑定」时原子标为 failed，迟到的绑定会失败、不再外发；
- * 再按记录判定：已绑定发件行看发件行状态，未绑定就是没外发，安排过定时的重排（最多 3 次），否则标失败。
+ * 再按记录判定：已绑定发件行看发件行状态，未绑定就是没外发，安排过定时的重排（本次安排最多 3 次），否则标失败。
+ * 标记条件复核草稿仍停在读到的这一轮（attempt 与 claimed_at 一致）：读取之后草稿已结束并被重新认领时，不碰新一轮的记录
  */
 async function recoverStale(env: Env, row: DraftRow): Promise<void> {
-  await createDb(env).update(idempotencyRecords).set({ status: 'failed', errorDetail: '草稿发送中断，未外发', updatedAt: new Date() })
+  const db = createDb(env);
+  const sameRound = db.select({ id: drafts.id }).from(drafts).where(and(eq(drafts.id, row.id), eq(drafts.status, 'sending'),
+    eq(drafts.attempt, row.attempt), row.claimedAt ? eq(drafts.claimedAt, row.claimedAt) : isNull(drafts.claimedAt)));
+  await db.update(idempotencyRecords).set({ status: 'failed', errorDetail: '草稿发送中断，未外发', updatedAt: new Date() })
     .where(and(eq(idempotencyRecords.actorType, 'draft'), eq(idempotencyRecords.actorId, row.id), eq(idempotencyRecords.key, String(row.attempt)),
-      eq(idempotencyRecords.status, 'pending'), isNull(idempotencyRecords.messageId)));
+      eq(idempotencyRecords.status, 'pending'), isNull(idempotencyRecords.messageId), exists(sameRound)));
   const outcome = await failureOutcome(env, row, new AppError('internal', '发送中断（超过 15 分钟未完成）'), 'scheduled', 'scheduled');
   await settle(env, row, outcome);
 }
@@ -732,7 +781,10 @@ export async function dispatchDueDrafts(env: Env, ctx: ExecCtx, now = Date.now()
   const staleIds = stale!.results.map((item) => item.id).filter((id) => !claimedIds.includes(id));
   if (!claimedIds.length && !staleIds.length) return report;
   const rows = await db.select().from(drafts).where(inArray(drafts.id, [...claimedIds, ...staleIds])).all();
-  for (const row of rows.filter((item) => staleIds.includes(item.id) && item.status === 'sending')) {
+  // 重读的行要仍是租约到期的那一轮：两次读取之间草稿可能已结束并被重新认领，新一轮的 claimed_at 还没到期
+  const lease = now - DRAFT_SENDING_LEASE_MS;
+  for (const row of rows.filter((item) => staleIds.includes(item.id) && item.status === 'sending'
+    && item.claimedAt !== null && item.claimedAt.getTime() < lease)) {
     try { await recoverStale(env, row); report.recovered++; }
     catch (error) { console.error('草稿发送租约恢复失败:', error); }
   }
@@ -798,14 +850,18 @@ export async function dispatchDueDrafts(env: Env, ctx: ExecCtx, now = Date.now()
   return report;
 }
 
-/** 每日维护：删除超过保留期的已发送草稿与它们的正文对象（附件已在发送时回收；发件记录不受影响） */
+/**
+ * 每日维护：删除超过保留期的已发送草稿与它们的正文对象（发件记录不受影响）。附件通常已在发送时回收；
+ * 回收失败（或发送中断后按发件记录判为已发送）留下的附件行同批释放，不再占着每人的待发送附件额度
+ */
 export async function purgeSentDrafts(env: Env, now = Date.now()): Promise<number> {
   const cutoff = now - SENT_DRAFT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
   const expired = `SELECT id FROM drafts WHERE status = 'sent' AND sent_at < ? LIMIT 1000`;
-  const [, deleted] = await env.db.batch([
+  const results = await env.db.batch([
     env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key) SELECT body_r2_key FROM drafts
       WHERE id IN (${expired}) AND body_r2_key IS NOT NULL`).bind(cutoff),
+    ...releaseDrafts(env, `draft_id IN (${expired})`, [cutoff]),
     env.db.prepare(`DELETE FROM drafts WHERE id IN (${expired})`).bind(cutoff),
   ]);
-  return deleted!.meta.changes ?? 0;
+  return results.at(-1)!.meta.changes ?? 0;
 }

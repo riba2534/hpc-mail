@@ -239,6 +239,13 @@
       "when": 1795420800005,
       "tag": "0034_disable_automatic_ai_code",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1795420800007,
+      "tag": "0036_draft_schedule_attempt_base",
+      "breakpoints": true
     }
   ]
 }
