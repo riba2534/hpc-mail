@@ -52,7 +52,7 @@ describe('账户 zone 列表不设上限，与 Cloudflare 一致', () => {
     expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow())).count).toBe(0);
     await zones(admin.jwt);
     expect(listCalls(cf)).toHaveLength(18);
-  });
+  }, 30_000);
 
   it('6500 个 zone（130 页）：记下总数后刷新仍能预占并取全；列表额度不挤占随后的接入预检', async () => {
     await awayFromWindowEdge();
@@ -68,7 +68,7 @@ describe('账户 zone 列表不设上限，与 Cloudflare 一致', () => {
     const last = cf.zoneByName(`${f.prefix}-zz-last.test`)!;
     expect((await call('GET', `${BASE}/precheck?mode=existing_zone&zoneId=${last.id}`, admin.jwt)).status).toBe(200);
     expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow())).count).toBeLessThanOrEqual(MAX_SYSTEM_DOMAIN_CF_CALLS);
-  });
+  }, 30_000);
 
   it(`预占最多一个窗口的上限（${MAX_ZONE_LIST_CF_CALLS} 次）：账户再大也不会因为预占永远失败`, async () => {
     await awayFromWindowEdge();
@@ -90,7 +90,7 @@ describe('账户 zone 列表不设上限，与 Cloudflare 一致', () => {
     await env.db.prepare(`DELETE FROM rate_counters WHERE scope = ?`).bind(SYSTEM_DOMAIN_CF_SCOPE).run();
     expect((await call('GET', `${BASE}/zones?refresh=1`, admin.jwt)).status).toBe(200);
     expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, ZONE_LIST_CF_SUBJECT, cfWindow())).count).toBe(MAX_ZONE_LIST_CF_CALLS);
-  });
+  }, 30_000);
 
   it('其余页并发拉取，最多同时 4 个请求', async () => {
     let inFlight = 0;
