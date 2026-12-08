@@ -39,7 +39,10 @@ const WINDOW_LIMIT = 50;
 /** 回填单轮按 id 检查的行数与最多记录的收据数 */
 const RECEIPT_BACKFILL_SCAN_ROWS = 1000;
 const BACKFILL_MAX_RECEIPTS = 200;
-/** 单轮最多读 R2 全文的次数与时长（正文里缺金额或卡尾号、且全文在 R2 时才读）；超出的收据留给下一轮 */
+/**
+ * 单轮最多读 R2 全文的次数与时长（正文里缺金额或卡尾号、且全文在 R2 时才读）；超出的收据留给下一轮。
+ * 采集、回填与补全各用一份：历史行的预览里多半没有卡尾号，回填会把额度用满，补全共用就永远轮不到
+ */
 const R2_READS_PER_RUN = 10;
 const R2_TIME_PER_RUN_MS = 10_000;
 
@@ -220,14 +223,13 @@ function parseProgress(raw: string | undefined): ReceiptBackfillProgress {
 }
 
 /**
- * 历史回填一批（每 5 分钟的定时任务调用），返回本轮新记录的收据数；之后用剩下的 R2 额度补全缺字段的收据。
+ * 历史回填一批（每 5 分钟的定时任务调用），返回本轮新记录的收据数；之后用补全自己的 R2 额度补全缺字段的收据。
  * 只检查创建满 1 小时的行（更新的由最近窗口采集负责）；碰到更新的行或取不满一批即 caughtUp，之后每轮从游标继续检查新行。
  * D1 往返：读进度 1 次、取行 1 次、写收据与进度 1 次（同一事务），补全另见 fillIncompleteReceipts。
  */
 export async function backfillClaudeReceipts(env: Env, now = Date.now(), scanRows = RECEIPT_BACKFILL_SCAN_ROWS): Promise<number> {
-  const budget = newBudget();
-  const inserted = await backfillBatch(env, now, scanRows, budget);
-  await fillIncompleteReceipts(env, now, budget);
+  const inserted = await backfillBatch(env, now, scanRows, newBudget());
+  await fillIncompleteReceipts(env, now);
   return inserted;
 }
 
