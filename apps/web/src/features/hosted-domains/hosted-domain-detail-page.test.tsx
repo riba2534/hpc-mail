@@ -124,6 +124,18 @@ describe('托管域名详情', () => {
     client.clear();
   });
 
+  it('Cloudflare 限流（429）：只提示服务端原因，不显示检测完成，生效进度保持原样', async () => {
+    mocks.get.mockResolvedValue(pending());
+    mocks.check.mockRejectedValue(new ApiError('Cloudflare 接口繁忙，请稍后再试', { code: 'rate_limited', httpStatus: 429 }));
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole('button', { name: '立即检测' }));
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith({ title: 'Cloudflare 接口繁忙，请稍后再试', variant: 'error' }));
+    expect(mocks.toast).toHaveBeenCalledTimes(1);
+    expect(within(screen.getByRole('list', { name: '开通环节' })).queryAllByText('已生效')).toHaveLength(0);
+    await waitFor(() => expect(screen.getByRole('button', { name: '立即检测' })).toBeEnabled());
+    client.clear();
+  });
+
   it('服务端跳过了太频繁的检测时提示稍后再试', async () => {
     mocks.get.mockResolvedValue(pending());
     mocks.check.mockResolvedValue(pending());

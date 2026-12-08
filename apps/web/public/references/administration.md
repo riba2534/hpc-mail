@@ -66,7 +66,7 @@ jq -n --argjson userId "$HPC_TARGET_USER_ID" --argjson ownerId "$HPC_CURRENT_OWN
 
 返回 `data:{mailbox,previousUserId,transferred,revokedShares}`。保留邮箱 ID、地址、显示名、原创建时间及全部历史收发邮件、回收站和附件；新主人取得完整邮箱权限，原主人失去普通所属权限。**旧共享全部撤销**，过户后不自动恢复；新收到的邮件使用新主人的个人通知/转发配置。以前收件的通知快照和任务保持原归属，不重新推送历史邮件。
 
-所有权变更、共享撤销和 `mailbox.transfer` 管理审计在同一事务内提交。主人已改变时返回 409 `conflict`，需重新读取并确认新状态，不能自动改 expectedOwnerId 强行覆盖。超时后的相同请求若目标已经是主人，返回 `transferred:false,revokedShares:0`，不重复记审计，也不清除新主人后来建立的共享。不存在邮箱/用户返回 404；禁用用户返回 400，不能把过户成功解读为替目标启用账号或修改密码。
+所有权变更、共享撤销和 `mailbox.transfer` 管理审计在同一事务内提交。主人已改变时返回 409 `conflict`，需重新读取并确认新状态，不能自动改 expectedOwnerId 强行覆盖。超时后的相同请求若目标已经是主人，返回 `transferred:false,revokedShares:0`，不重复记审计，也不清除新主人后来建立的共享。不存在邮箱/用户返回 404；禁用用户与系统保留用户（部署冒烟账号 `ci-smoke`）返回 400，不能把过户成功解读为替目标启用账号或修改密码。
 
 删除用户 **不删邮件**，邮箱变为未认领、历史可能由下一位 owner 继承。用户要求账户及邮件一起删除时，先核对并按授权清理该用户各邮箱历史（释放时 `deleteHistory=1`），再删账户；不能把单个 deleteUser 的成功报告成历史已全部消除。外发大附件独立保留链接的边界见附件参考。
 
@@ -96,7 +96,7 @@ hpc '/messages' --get --data-urlencode 'scope=unclaimed' --data-urlencode 'direc
 
 除 claim 外返回 `{results,done,unchanged,failed}`，results 与 items 同序，每项 `{address,status,mailboxId,ownerId,error}`，另按操作带 `deletedMessages`、`revokedShares`（释放与过户撤销的共享数，取消共享移除的人数）或 `addedShares`。status 为 `done`、`unchanged`（已归目标用户，或成员都已在/都不在名单里）或 `failed`；failed 时 `error:{code,message}`：`not_found` 邮箱不存在，`conflict` 当前所有者与 expectedOwnerId 不符，`forbidden`/`validation_failed` 不符合目标用户的权限或名单已满。
 
-**事务语义是逐项结果**：读取后逐项校验，失败项不影响其他项；其余项在同一个事务里一起提交，提交时复核读取时的所有者、目标用户与被分享人状态、额度，有任何变化则**整批不做**并返回 409 `conflict`，重新执行即可。超时后重试同一请求时，上次已完成的项会报 `unchanged`（过户、共享、取消共享）或 `not_found`（释放）。认领例外，沿用批量认领语义：按顺序认领，被占用的跳过，首个业务错误停止，之前认领的保留。整批错误：400 参数、被分享人不存在或已禁用、目标用户已禁用；404 目标用户不存在；409 提交前状态已变。
+**事务语义是逐项结果**：读取后逐项校验，失败项不影响其他项；其余项在同一个事务里一起提交，提交时复核读取时的所有者、目标用户与被分享人状态、额度，有任何变化则**整批不做**并返回 409 `conflict`，重新执行即可。超时后重试同一请求时，上次已完成的项会报 `unchanged`（过户、共享、取消共享）或 `not_found`（释放）。认领例外，沿用批量认领语义：按顺序认领，被占用的跳过，首个业务错误停止，之前认领的保留。整批错误：400 参数、被分享人不存在或已禁用、目标用户已禁用或是系统保留用户（认领与过户都不能以它为目标）；404 目标用户不存在；409 提交前状态已变。
 
 ```bash
 # 释放并删除历史，只处理仍归 $HPC_OWNER_ID 的地址
@@ -237,7 +237,7 @@ count 1–50 默认 1；maxUses 1–1000 默认 1；expiresAt 可选 ISO 8601 �
 | `retention` | `{unclaimedDays,allMessagesDays}`；0–3650 天，0 关闭该项定时清理 |
 | `ai_model` | `{baseUrl,apiKey,model}`；全站唯一的 AI 模型（OpenAI 兼容 Chat Completions），翻译与验证码 AI 兜底共用；三项都非空才算已配置。baseUrl 为 https 根地址，不含 `/chat/completions`；apiKey 只写，回显为 `******`，提交 `******` 保留原值、空串清除；沿用已存 Key 时 baseUrl 的 origin 与路径必须与已保存的一致（协议、主机、端口或路径变化都算换了接口，末尾斜杠视为相同），否则仍提交 `******` 返回 400 `validation_failed`，需要重新填写 apiKey，防止已存的 Key 被发往新地址；清空 baseUrl 可沿用已存 Key |
 | `translation` | `{enabled,dailyCharsPerUser}`；AI 翻译开关与额度。enabled=true 要求 `ai_model` 已配置，同一请求同时提交两者时按合并后的结果校验（翻译开着时不能单独清空模型）；dailyCharsPerUser 0–10000000，每用户每 UTC 日发送给模型的字符数，0 不限，admin 不豁免 |
-| `hosted_domains` | `{enabled,maxPerUser,maxPendingPerUser,maxPendingTotal,pendingDays,autoClaimLimit}`；用户托管域名开关与额度（Worker 还需配置 Cloudflare 凭据，`/api/config` 的 `hostedDomainsEnabled` 反映两者）。maxPerUser 0–1000（0 不限）为普通用户最多拥有的域名数；maxPendingPerUser 1–100 与 maxPendingTotal 1–1000 限制同时等待 NS 生效的数量，保护站长 Cloudflare 账户的添加额度；pendingDays 1–28 天未改 NS 自动删除；autoClaimLimit 0–100000（默认 0 不限）为每个托管域名自动认领的地址上限，设为正数时域内地址达到后未认领新地址的来信拒收，手动认领始终不受限。管理员不受个人上限，受全站等待数限制。全站托管域名、暂停/恢复与凭据健康检查见 `/api/admin/hosted-domains…`，详情、成员、过户、删除复用 `/api/hosted-domains/:id…`（管理员有全部权限），见[邮箱参考](mailboxes-and-domains.md#用户托管域名) |
+| `hosted_domains` | `{enabled,maxPerUser,maxPendingPerUser,maxPendingTotal,pendingDays,autoClaimLimit}`；用户托管域名开关与额度（Worker 还需配置 Cloudflare 凭据，`/api/config` 的 `hostedDomainsEnabled` 反映两者）。maxPerUser 为非负整数（0 不限）、普通用户最多拥有的域名数；maxPendingPerUser 与 maxPendingTotal 为正整数，限制同时等待 NS 生效的数量，保护站长 Cloudflare 账户的添加额度；这几项都没有本站自定的上限，能托管多少以站长 Cloudflare 账户为准；pendingDays 1–28 天未改 NS 自动删除（从进入等待起算）；autoClaimLimit 非负整数（默认 0 不限）为每个托管域名自动认领的地址上限，设为正数时域内地址达到后未认领新地址的来信拒收，手动认领始终不受限。管理员不受个人上限，受全站等待数限制。全站托管域名、暂停/恢复与凭据健康检查见 `/api/admin/hosted-domains…`，详情、成员、过户、删除复用 `/api/hosted-domains/:id…`（管理员有全部权限），见[邮箱参考](mailboxes-and-domains.md#用户托管域名) |
 | `delivery_events` | `{enabled}`，默认 true；外发投递回执的事件订阅开关。关闭只停止新建订阅，已有订阅的事件仍会回写，见[投递回执与抑制名单](#投递回执与抑制名单) |
 
 外发 dailyRecipients 以每次请求去重后的收件地址计数，不是跨全天同一收件人只计一次；站内/外收件均计入。系统当前策略必须先读取，不把 schema 默认值当线上设置。

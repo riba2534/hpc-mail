@@ -91,6 +91,21 @@ describe('重新接入', () => {
     client.clear();
   });
 
+  it('Cloudflare 限流（429）：提示服务端原因，不提示已重新接入，对话框保留可重试', async () => {
+    mocks.get.mockResolvedValue(moved());
+    mocks.reconnect.mockRejectedValueOnce(new ApiError('Cloudflare 接口繁忙，请稍后再试', { code: 'rate_limited', httpStatus: 429 }));
+    const client = mount();
+    fireEvent.click(await screen.findByRole('button', { name: '重新接入' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    fireEvent.click(dialog.getByRole('button', { name: '重新接入' }));
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith({ title: 'Cloudflare 接口繁忙，请稍后再试', variant: 'error' }));
+    expect(mocks.toast).toHaveBeenCalledTimes(1);
+    // 对话框保留、按钮恢复可点，可以稍后直接重试
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('button', { name: '重新接入' })).toBeEnabled());
+    client.clear();
+  });
+
   it('成员与未迁走的域名不显示重新接入', async () => {
     mocks.get.mockResolvedValue(moved({ role: 'member', ownerUserId: 9, ownerUsername: 'bob' }));
     let client = mount({ ...alice, id: 3, username: 'carol' });

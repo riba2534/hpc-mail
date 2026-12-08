@@ -28,6 +28,7 @@ const AUDIT_VALUE_MAX = 80;
 const SUPPORTED = new Set<string>(HOSTED_DNS_RECORD_TYPES);
 const CAA_TAGS = new Set<string>(HOSTED_DNS_CAA_TAGS);
 const CAA_FLAGS = new Set([0, 128]);
+const ZONE_GONE = 'Cloudflare 中该域名的 zone 已被删除，请先在域名详情点「重新接入」';
 
 interface DnsZone {
   creds: CloudflareCredentials;
@@ -41,12 +42,12 @@ async function openZone(env: Env, viewer: Viewer, id: number, op: DnsOperation):
   if (!creds) throw new AppError('forbidden', '本站未开启域名托管');
   const write = op !== 'list';
   const admin = viewer.role === 'admin' ? 1 : 0;
-  // 全站只计能走到 Cloudflare 的请求：域名存在、zone 已建好、不在删除中，调用者是所有者或管理员，
+  // 全站只计能走到 Cloudflare 的请求：域名存在、zone 已建好且没有确认被删除、不在删除中，调用者是所有者或管理员，
   // 暂停的域名只有管理员能写；无关用户、成员与其他被拒绝的请求占不了全站额度
   const { row, access } = await meterHostedCall(env, viewer, id, {
     scope: HOSTED_DNS_RATE_SCOPE, limit: MAX_HOSTED_DNS_REQUESTS_PER_MINUTE, calls: CF_CALLS[op],
     eligible: {
-      sql: `EXISTS (SELECT 1 FROM hosted_domains WHERE id = ? AND zone_id IS NOT NULL AND status <> 'deleting'
+      sql: `EXISTS (SELECT 1 FROM hosted_domains WHERE id = ? AND zone_id IS NOT NULL AND zone_status <> 'missing' AND status <> 'deleting'
         AND (user_id = ? OR ? = 1) AND (? = 0 OR ? = 1 OR status <> 'suspended'))`,
       params: [id, viewer.id, admin, write ? 1 : 0, admin],
     },
@@ -57,6 +58,8 @@ async function openZone(env: Env, viewer: Viewer, id: number, op: DnsOperation):
   if (row.status === 'deleting') throw new AppError('conflict', '域名正在删除');
   if (write && row.status === 'suspended' && viewer.role !== 'admin') throw new AppError('forbidden', '域名已被管理员暂停，解析只读');
   if (!row.zoneId) throw new AppError('conflict', '域名还在创建中，请稍后再试');
+  // 已确认 zone 被删除（迁走后被 Cloudflare 删除或撤回了重新接入）：不再调用 Cloudflare
+  if (row.zoneStatus === 'missing') throw new AppError('conflict', ZONE_GONE);
   return { creds, zoneId: row.zoneId, domain: row.domain };
 }
 
@@ -68,8 +71,9 @@ function dnsError(error: unknown): AppError {
   }
   if (error.status === 429) return new AppError('rate_limited', 'Cloudflare 接口繁忙，请稍后再试');
   if (error.has(81053, 81054, 81056, 81057, 81058)) return new AppError('conflict', '已存在冲突的记录：同名下已有相同或不能共存的记录');
-  // 不存在的 zone 返回 403/9109 或 404/7003；凭据失效同样只能由站长处理
-  if (error.has(9109, 7003) || error.status === 401 || error.status === 403) {
+  // 不存在的 zone 返回 403/9109、404/7003 或 400/1001（已被删除的 zone，与 cloudflare.ts 的「可能不存在」同一口径）；
+  // 凭据失效同样只能由站长处理
+  if (error.has(9109, 7003, 1001) || error.status === 401 || error.status === 403) {
     return new AppError('conflict', 'Cloudflare 中的域名已不可用，请联系管理员');
   }
   if (error.has(81044) || error.status === 404) return new AppError('not_found', '解析记录不存在');

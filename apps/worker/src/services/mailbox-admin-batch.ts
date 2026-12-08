@@ -9,7 +9,7 @@
  * 审计每项一行（与单个接口同名的 action），detail 末尾带本次请求 id，同一批可据此归组。
  */
 import {
-  MAX_MAILBOX_GRANTEES,
+  MAX_MAILBOX_GRANTEES, RESERVED_USERNAMES,
   type AdminBatchClaimRequest, type AdminBatchReleaseRequest, type AdminBatchReplaceSharesRequest, type AdminBatchShareRequest,
   type AdminBatchTransferRequest, type AdminClaimAndShareRequest, type AdminClaimAndShareResult,
   type AdminMailboxBatchItemResult, type AdminMailboxBatchResult, type BatchClaimMailboxResult, type ErrorCode,
@@ -144,6 +144,8 @@ function targetUserFrom(result: D1Result | undefined, inactiveMessage: string): 
   const row = result?.results?.[0] as { id: number; username: string; role: Role; status: UserStatus;
     mailbox_policy: string | null; mailbox_policy_revision: number } | undefined;
   if (!row) throw new AppError('not_found', '目标用户不存在');
+  // 系统保留用户（CI 冒烟账号）必须保持没有邮箱，否则部署前的冒烟账号检查失败
+  if (RESERVED_USERNAMES.includes(row.username)) throw new AppError('validation_failed', '系统保留用户不能认领或接收邮箱');
   if (row.status !== 'active') throw new AppError('validation_failed', inactiveMessage);
   return {
     id: Number(row.id), username: row.username, role: row.role, status: row.status,
