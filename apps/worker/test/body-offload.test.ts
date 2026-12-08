@@ -232,7 +232,9 @@ describe('读取两种存储形态', () => {
     const o = await owner('notify-r2');
     await updateUserNotifyPrefs(env, o.viewer.userId, { pushdeer: { enabled: true, endpoint: '', pushkey: 'PDU_SYNTHETIC_TEST' } });
     await env.r2.put('body/notify-r2.json', JSON.stringify({ text: '', html: '<p>Full R2 body for notify</p>' }));
-    const row = await legacy({ address: o.address, notifyOwnerIds: [o.viewer.userId], bodyText: 'D1 search text', bodyR2Key: 'body/notify-r2.json', createdAt: new Date() });
+    // 补录只看收妥满 90 秒的邮件
+    const row = await legacy({ address: o.address, notifyOwnerIds: [o.viewer.userId], bodyText: 'D1 search text', bodyR2Key: 'body/notify-r2.json',
+      createdAt: new Date(Date.now() - 5 * 60_000) });
     await repairUnqueuedNotifications(env);
     const jobs = await db.select().from(notificationJobs).where(eq(notificationJobs.messageId, row.id)).all();
     expect(jobs).toHaveLength(1);

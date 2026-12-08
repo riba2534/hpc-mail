@@ -459,10 +459,12 @@ describe('验证链接收件识别与输出', () => {
     expect(job!.payload).toEqual({});
     expect(delivered.map((body) => body.message.verificationLink)).toEqual([verifyUrl]);
 
-    // 升级前入队的载荷没有该字段：投递时补空串
+    // 升级前入队的载荷没有该字段：投递时补空串（入队与投递都复核源邮件仍在，另建一封真实存在的邮件）
     delivered.length = 0;
+    const legacy = (await createDb(env).insert(messages).values({ direction: 'inbound', address, domain: 'hpc.email', status: 'received',
+      fromAddress: 'legacy@example.org', subject: 'legacy', preview: 'legacy' }).returning({ id: messages.id }).get())!;
     const ids = await enqueueMailNotifications(env, null, { ownerIds: [user.id], text: 'legacy', message: {
-      id: row!.id + 100000, address, fromAddress: 'legacy@example.org', fromName: 'Legacy', subject: 'legacy',
+      id: legacy.id, address, fromAddress: 'legacy@example.org', fromName: 'Legacy', subject: 'legacy',
       verificationCode: '', preview: 'legacy', createdAt: new Date().toISOString() } });
     await processNotificationJobs(env, { jobIds: ids });
     expect(delivered.map((body) => body.message.verificationLink)).toEqual(['']);

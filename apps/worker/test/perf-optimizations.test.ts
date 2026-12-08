@@ -16,7 +16,7 @@ import { extractCodeByRegex, resolveVerificationCode } from '../src/services/cod
 import { getRoutableDomains } from '../src/services/domain.js';
 import { buildFeishuEmailCard, sendFeishuNotification } from '../src/services/feishu.js';
 import { countUnread, getThread, markAllRead } from '../src/services/message.js';
-import { enqueueMailNotifications, processNotificationJobs } from '../src/services/notification-jobs.js';
+import { enqueueMailNotifications, NOTIFICATION_REPAIR_SQL, processNotificationJobs } from '../src/services/notification-jobs.js';
 import { updateUserNotifyPrefs } from '../src/services/notify-prefs.js';
 import { sendMail } from '../src/services/outbound.js';
 import { minuteWindow, readCounter } from '../src/services/rate-counter.js';
@@ -424,8 +424,11 @@ describe('飞书通知', () => {
 
     const userId = await seedUser('perf-feishu-audit');
     await updateUserNotifyPrefs(env, userId, { feishu });
+    // 入队与投递都复核源邮件仍在，任务须指向真实存在的邮件
+    const source = (await createDb(env).insert(messages).values({ direction: 'inbound', address: 'perf-feishu@hpc.email', domain: 'hpc.email',
+      status: 'received', subject: 's', preview: 'body' }).returning({ id: messages.id }).get())!;
     const ids = await enqueueMailNotifications(env, null, { ownerIds: [userId], text: 'body', message: {
-      id: 990_001, address: 'perf-feishu@hpc.email', fromAddress: 'a@example.net', fromName: '', subject: 's',
+      id: source.id, address: 'perf-feishu@hpc.email', fromAddress: 'a@example.net', fromName: '', subject: 's',
       verificationCode: '', preview: 'body', createdAt: new Date().toISOString(),
     } });
     await processNotificationJobs(env, { jobIds: ids });
@@ -489,7 +492,7 @@ describe('定时任务', () => {
     const faulty = { ...env, db: new Proxy(env.db, {
       get(target, property) {
         if (property === 'prepare') return (query: string) => {
-          if (/from "notification_jobs" where \("notification_jobs"\."created_at" </.test(query)) throw new Error('injected failure');
+          if (/^DELETE FROM notification_jobs WHERE id IN/.test(query)) throw new Error('injected failure');
           return target.prepare(query);
         };
         const value = Reflect.get(target, property);
@@ -505,9 +508,7 @@ describe('定时任务', () => {
   });
 
   it('补录查询使用待补录部分索引', async () => {
-    const plan = await env.db.prepare(`EXPLAIN QUERY PLAN SELECT id FROM messages INDEXED BY idx_messages_notification_outbox
-      WHERE notify_owner_ids IS NOT NULL AND notifications_queued_at IS NULL AND deleted_at IS NULL
-        AND direction = 'inbound' AND status IN ('received', 'degraded') ORDER BY created_at, id LIMIT 30`).all<{ detail: string }>();
+    const plan = await env.db.prepare(`EXPLAIN QUERY PLAN ${NOTIFICATION_REPAIR_SQL}`).bind(Date.now() - 90_000, 30).all<{ detail: string }>();
     expect(plan.results.map(row => row.detail).join(' ')).toContain('idx_messages_notification_outbox');
     const purge = await env.db.prepare('EXPLAIN QUERY PLAN SELECT DISTINCT purge_token FROM messages WHERE purge_token IS NOT NULL LIMIT 20').all<{ detail: string }>();
     expect(purge.results.map(row => row.detail).join(' ')).toContain('idx_messages_purge_token');
