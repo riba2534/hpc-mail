@@ -10,8 +10,9 @@ import {
   CLAUDE_DOMAIN_BANS_SQL, CLAUDE_DOMAIN_COUNTS_SQL, CLAUDE_MAIL_STATS_SQL, CLAUDE_RECEIPTS_LOOKUP_SQL, lookupClaudeAddresses, lookupClaudeDomains,
 } from '../src/services/admin-lookup.js';
 import {
-  backfillClaudeReceipts, harvestRecentClaudeReceipts, parseClaudeReceipt, RECEIPT_BACKFILL_PROGRESS_KEY, RECEIPT_BACKFILL_SCAN_SQL,
-  RECEIPT_LEGACY_AUTH_CUTOFF_MS, RECEIPT_PURGE_SQL, RECEIPT_WINDOW_SQL, type ReceiptBackfillProgress,
+  backfillClaudeReceipts, fillIncompleteReceipts, harvestRecentClaudeReceipts, parseClaudeReceipt, RECEIPT_BACKFILL_PROGRESS_KEY,
+  RECEIPT_BACKFILL_SCAN_SQL, RECEIPT_FILL_PROGRESS_KEY, RECEIPT_FILL_SCAN_SQL, RECEIPT_LEGACY_AUTH_CUTOFF_MS, RECEIPT_PURGE_SQL,
+  RECEIPT_WINDOW_SQL, type ReceiptBackfillProgress,
 } from '../src/services/claude-receipts.js';
 import { releaseMailbox } from '../src/services/mailbox.js';
 import { purgeMatchingMessages } from '../src/services/message-lifecycle.js';
@@ -295,6 +296,11 @@ describe('收据采集', () => {
     const purge = await planOf(RECEIPT_PURGE_SQL, 't');
     expect(purge).toMatch(/idx_messages_purge_token/);
     expect(purge).not.toMatch(/SCAN messages\b/);
+    // 补全：收据按主键从游标往后取一批，只有缺字段的才按主键连原邮件
+    const fill = await planOf(RECEIPT_FILL_SCAN_SQL, 0, 500);
+    expect(fill).toMatch(/SEARCH claude_receipts USING INTEGER PRIMARY KEY \(rowid>\?\)/);
+    expect(fill).toMatch(/SEARCH m USING INTEGER PRIMARY KEY \(rowid=\?\) LEFT-JOIN/);
+    expect(fill).not.toMatch(/SCAN (claude_receipts|messages|m)\b/);
   });
 });
 
@@ -456,5 +462,100 @@ describe('/v1/admin/claude 查询', () => {
     const response = await app.request('/v1/admin/claude/domains?domains=a.test', {}, env, ctx);
     await waitOnExecutionContext(ctx);
     expect(response.status).toBe(401);
+  });
+});
+
+describe('收据字段补全与币种', () => {
+  /** 补全游标停在当前最后一张收据：之前用例留下的收据不参与本用例 */
+  async function fillFromNow() {
+    const last = await env.db.prepare('SELECT coalesce(max(id), 0) AS id FROM claude_receipts').first<{ id: number }>();
+    await env.db.prepare('DELETE FROM settings WHERE key = ?').bind(RECEIPT_FILL_PROGRESS_KEY).run();
+    await env.db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
+      .bind(RECEIPT_FILL_PROGRESS_KEY, JSON.stringify({ cursor: last!.id, recorded: 0, caughtUp: false, updatedAt: 0 })).run();
+  }
+  async function fillCursor(): Promise<number> {
+    const row = await env.db.prepare('SELECT value FROM settings WHERE key = ?').bind(RECEIPT_FILL_PROGRESS_KEY).first<{ value: string }>();
+    return (JSON.parse(row!.value) as ReceiptBackfillProgress).cursor;
+  }
+  const brokenR2 = () => ({ ...env, r2: new Proxy(env.r2, { get(target, property) {
+    if (property === 'get') return async () => { throw new Error('R2 temporarily unavailable'); };
+    const value = Reflect.get(target, property);
+    return typeof value === 'function' ? value.bind(target) : value;
+  } }) } as typeof env);
+
+  it('D1 正文有金额但缺卡尾号、全文在 R2 时也读全文补上', async () => {
+    const domain = domainOf();
+    await env.r2.put('body/receipt-card.json', JSON.stringify({ text: SAMPLE, html: '' }));
+    const mail = await receive(`card@${domain}`, { bodyText: 'Receipt from Anthropic, PBC $100.00 Paid on November 17, 2026',
+      bodyR2Key: 'body/receipt-card.json' });
+    await harvestRecentClaudeReceipts(env);
+    expect((await receiptsOf([mail.id])).get(mail.id)).toMatchObject({ amountCents: 10_000, currency: 'USD', cardLast4: '4242' });
+  });
+
+  it('R2 暂时读不到：先按 D1 正文记录，补全读到全文前游标不越过这一行，之后补齐缺的字段', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const domain = domainOf();
+    await fillFromNow();
+    await env.r2.put('body/receipt-retry.json', JSON.stringify({ text: SAMPLE.replace('with - 4242', 'with - 7777'), html: '' }));
+    const mail = await receive(`retry@${domain}`, { bodyText: 'Receipt from Anthropic, PBC $100.00 Paid on November 17, 2026',
+      bodyR2Key: 'body/receipt-retry.json' });
+    const before = await fillCursor();
+    await harvestRecentClaudeReceipts(brokenR2());
+    expect((await receiptsOf([mail.id])).get(mail.id)).toMatchObject({ amountCents: 10_000, cardLast4: null });
+
+    expect(await fillIncompleteReceipts(brokenR2())).toBe(0);
+    expect((await receiptsOf([mail.id])).get(mail.id)).toMatchObject({ cardLast4: null });
+    expect(await fillCursor()).toBe(before);
+
+    expect(await fillIncompleteReceipts(env)).toBe(1);
+    expect((await receiptsOf([mail.id])).get(mail.id)).toMatchObject({ amountCents: 10_000, currency: 'USD', cardLast4: '7777' });
+    expect(await fillCursor()).toBeGreaterThan(before);
+    // 幂等：再跑一轮不再改写
+    expect(await fillIncompleteReceipts(env)).toBe(0);
+  });
+
+  it('回填步骤补全已有的缺字段收据：只填空着的字段，原邮件已删除的直接越过', async () => {
+    const domain = domainOf();
+    await fillFromNow();
+    // 回填游标已追上，本轮只做补全
+    const lastMessage = await env.db.prepare('SELECT max(id) AS id FROM messages').first<{ id: number }>();
+    await setProgress({ cursor: lastMessage!.id, caughtUp: true });
+    await env.r2.put('body/receipt-legacy.json', JSON.stringify({ text: '', html: `<p>${SAMPLE}</p>` }));
+    const plain = (address: string, extra: Partial<typeof messages.$inferInsert>) => db.insert(messages).values({ address, domain,
+      direction: 'inbound', status: 'received', fromAddress: INVOICE, subject: 'Your receipt from Anthropic, PBC', ...extra }).returning().get();
+    const inR2 = (await plain(`r2@${domain}`, { bodyText: 'Receipt from Anthropic', bodyR2Key: 'body/receipt-legacy.json' }))!;
+    const inline = (await plain(`inline@${domain}`, { bodyText: '', bodyHtml: `<p>${SAMPLE.replace('with - 4242', 'with - 2222')}</p>` }))!;
+    const gone = 700_000_000 + sequence;
+    const record = (messageId: number, values: { amountCents: number | null; currency: string | null; cardLast4: string | null }) =>
+      db.insert(claudeReceipts).values({ messageId, address: `x@${domain}`, domain, receivedAt: new Date(), subject: 'Your receipt', ...values });
+    await record(inR2.id, { amountCents: 10_000, currency: 'USD', cardLast4: null });
+    // 已有的卡尾号不被全文里的值覆盖
+    await record(inline.id, { amountCents: null, currency: null, cardLast4: '1111' });
+    await record(gone, { amountCents: null, currency: null, cardLast4: null });
+
+    await backfillClaudeReceipts(env);
+    const filled = await receiptsOf([inR2.id, inline.id, gone]);
+    expect(filled.get(inR2.id)).toMatchObject({ amountCents: 10_000, currency: 'USD', cardLast4: '4242' });
+    expect(filled.get(inline.id)).toMatchObject({ amountCents: 10_000, currency: 'USD', cardLast4: '1111' });
+    expect(filled.get(gone)).toMatchObject({ amountCents: null, cardLast4: null });
+    const last = await env.db.prepare('SELECT max(id) AS id FROM claude_receipts').first<{ id: number }>();
+    expect(await fillCursor()).toBe(last!.id);
+  });
+
+  it('非美元收据不推断档位：单张收据与地址的档位都为 null', async () => {
+    const domain = domainOf();
+    const insert = (address: string, offset: number, amountCents: number, currency: string) => db.insert(claudeReceipts).values({
+      messageId: 600_000_000 + sequence * 10 + offset, address, domain, receivedAt: new Date(Date.now() - (10 - offset) * DAY),
+      subject: 'Your receipt from Anthropic', amountCents, currency, cardLast4: '4242' });
+    await insert(`mixed@${domain}`, 1, 10_000, 'USD');
+    await insert(`mixed@${domain}`, 2, 10_000, 'GBP');
+    await insert(`euro@${domain}`, 3, 20_000, 'EUR');
+    await insert(`usd@${domain}`, 4, 20_000, 'USD');
+    const [mixed, euro, usd] = await lookupClaudeAddresses(env, [`mixed@${domain}`, `euro@${domain}`, `usd@${domain}`]);
+    expect(mixed!.receipts.map((receipt) => [receipt.currency, receipt.tier])).toEqual([['USD', '5x'], ['GBP', null]]);
+    // 最近一张能识别金额的是英镑收据
+    expect(mixed!.tier).toBeNull();
+    expect(euro).toMatchObject({ tier: null, receipts: [{ amountCents: 20_000, currency: 'EUR', tier: null }] });
+    expect(usd).toMatchObject({ tier: '20x' });
   });
 });
