@@ -29,7 +29,7 @@ describe('定时任务分工', () => {
   it('每日维护只跑维护步骤，5 分钟任务不跑维护步骤（16:00 两个 cron 同时触发时不重复）', async () => {
     const daily = await scheduledSteps(true);
     expect(daily).toEqual(expect.arrayContaining(['claude_facts.catchup', 'idempotency.cleanup', 'counters', 'retention', 'trash',
-      'attachments.orphans', 'hosted_domains.tombstones']));
+      'attachments.orphans', 'hosted_domains.tombstones', 'delivery_events.verify', 'system_domains.inspect']));
     for (const regular of ['inbound.repair', 'notification.repair', 'notification.process', 'purge.recover', 'outbound.stale',
       'idempotency.reclaim', 'claude_facts.harvest',
       'claude_receipts.harvest', 'claude_receipts.backfill', 'storage.leases', 'storage.links', 'bodies.offload', 'storage.cleanup',
