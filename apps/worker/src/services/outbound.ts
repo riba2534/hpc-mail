@@ -49,15 +49,16 @@ import { extractCodeByRegex } from './code-extract.js';
 import { extractVerificationLink } from './link-extract.js';
 import { hasRasterSignature, isRestrictedForwardAttachment, protectMailBody, safeMailContentId } from './protected-mail.js';
 import { assertHostedSendable, getRoutableDomains } from './domain.js';
-import { HOSTED_SEND_CLAIM_SQL, resolveDeliveryOwners } from './mailbox.js';
+import { HOSTED_SEND_CLAIM_SQL, hostedWithdrawStatements, resolveDeliveryOwners } from './mailbox.js';
 import { loadSourceMessage } from './message.js';
 import { loadNotifyOwners } from './notify-prefs.js';
 import {
-  andGuards, bumpCounter, counterReadStatement, counterResult, counterStatement, dayWindow, minuteWindow, OUTBOUND_QUOTA_SCOPE,
-  type CounterGuard,
+  andGuards, bumpCounter, counterReadStatement, counterResult, counterStatement, counterWithinGuard, dayWindow, minuteWindow,
+  OUTBOUND_QUOTA_SCOPE, type CounterGuard,
 } from './rate-counter.js';
 import { settleUrlFetch, urlFetchStatement } from './url-fetch-budget.js';
 import { getSettings } from './setting.js';
+import { cleanupJobStatement, queueCleanup } from './storage-cleanup.js';
 import { attachmentKey, getExt, sha256Hex16 } from './storage.js';
 import { assertSendBodySize, bodyBytes, storeMailBody } from './mail-body.js';
 import { forwardReceivedMail, type ForwardAttachment } from './forwarding.js';
@@ -115,13 +116,6 @@ export function attachmentDisposition(ref: { contentId?: string; disposition?: s
 }
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
-
-/** D1 写入结果不明时也只登记清理；任务执行前检查活引用，不能直接擦除可能已提交的对象。 */
-async function queueObjectCleanup(env: Env, keys: string[]): Promise<void> {
-  if (!keys.length) return;
-  try { await createDb(env).insert(storageCleanupJobs).values(keys.map(r2Key => ({ r2Key }))).onConflictDoNothing(); }
-  catch (error) { console.error('发件对象清理登记失败:', error); }
-}
 
 /** 发送中引用对象的租约时长：清理任务不删有效租约下的对象，投递结束时释放；进程中断时到期后由 cron 回收 */
 const DELIVERY_LEASE_MS = 3600_000;
@@ -256,12 +250,12 @@ async function assertOutboundQuota(
   const subject = String(sender.userId);
   const window = dayWindow();
   const minute = minuteWindow(1);
-  const current = (column: 'count' | 'units') =>
-    `COALESCE((SELECT ${column} FROM rate_counters WHERE scope = ? AND subject = ? AND "window" = ?), 0)`;
-  const key = [OUTBOUND_QUOTA_SCOPE, subject, window];
   const limits: CounterGuard[] = [
-    ...(quota.dailyOutbound > 0 ? [{ sql: `${current('count')} + 1 <= ?`, params: [...key, quota.dailyOutbound] }] : []),
-    ...(quota.dailyRecipients > 0 ? [{ sql: `${current('units')} + ? <= ?`, params: [...key, recipientCount, quota.dailyRecipients] }] : []),
+    ...(quota.dailyOutbound > 0 ? [counterWithinGuard(OUTBOUND_QUOTA_SCOPE, subject, window, quota.dailyOutbound - 1)] : []),
+    ...(quota.dailyRecipients > 0 ? [{
+      sql: 'COALESCE((SELECT units FROM rate_counters WHERE scope = ? AND subject = ? AND "window" = ?), 0) + ? <= ?',
+      params: [OUTBOUND_QUOTA_SCOPE, subject, window, recipientCount, quota.dailyRecipients],
+    }] : []),
   ];
   const guard = counted ? andGuards(...limits) : undefined;
   // 外发日配额与 URL 附件的每分钟拉取额度（管理员也计）合在同一次往返里占用。拉取额度排在前面、带同一个守卫：
@@ -290,7 +284,7 @@ async function assertOutboundQuota(
   if (urlCount) {
     try { await settleUrlFetch(env, sender.userId, urlCount, minute, results[0]); }
     catch (error) {
-      if (hold) await releaseOutboundQuota(env, hold);
+      await releaseOutboundQuota(env, hold);
       throw error;
     }
   }
@@ -483,7 +477,7 @@ async function persistAttachments(
         disposition: attachmentsTable.disposition,
       });
   } catch (error) {
-    await queueObjectCleanup(env, uploadedKeys);
+    await queueCleanup(env, uploadedKeys);
     throw error;
   }
 }
@@ -603,8 +597,6 @@ function summarize(
   };
 }
 
-const headerTokenFits = (token: string) => new TextEncoder().encode(token).byteLength <= MAX_HEADER_TOKEN_BYTES;
-
 /**
  * 校验并构造回复线程头（回复的原邮件须对发件人可见，同详情口径，不存在与不可见同为 source_unavailable）。
  * 原信的 Message-ID 与 References 由外部发件方决定、历史邮件入库时没有清洗：Message-ID 含空白或控制字符、
@@ -620,11 +612,11 @@ async function resolveReply(
   if (!replyToMessageId) return { reply: null, inReplyTo: null, references: '' };
   const orig = verified?.id === replyToMessageId
     ? verified : await loadSourceMessage(env, sender, replyToMessageId, '回复的原邮件不存在或不可见', 'reply');
-  if (!orig.messageId || /[\s\x00-\x1f\x7f]/.test(orig.messageId) || !headerTokenFits(orig.messageId)) {
+  if (!orig.messageId || /[\s\x00-\x1f\x7f]/.test(orig.messageId) || hasUnfoldableToken(orig.messageId)) {
     return { reply: null, inReplyTo: null, references: '' };
   }
   const references = [...new Set([orig.references, orig.inReplyTo, orig.messageId]
-    .filter(Boolean).flatMap(value => value!.match(/<[^<>\s\x00-\x1f\x7f]+>/g) ?? []))].filter(headerTokenFits).join(' ');
+    .filter(Boolean).flatMap(value => value!.match(/<[^<>\s\x00-\x1f\x7f]+>/g) ?? []))].filter((token) => !hasUnfoldableToken(token)).join(' ');
   return { reply: { inReplyTo: orig.messageId, references }, inReplyTo: orig.messageId, references };
 }
 
@@ -894,7 +886,7 @@ export async function sendMail(
       } catch (markError) { console.error('未外发的发件行标记失败延迟:', markError); }
     }
     await releaseOutboundQuota(env, quotaHold).catch((cause) => console.error('未外发的发件额度退还失败:', cause));
-    if (!outbound && storedBody?.bodyR2Key) await queueObjectCleanup(env, [storedBody.bodyR2Key]);
+    if (!outbound) await queueCleanup(env, [storedBody?.bodyR2Key]);
     throw error;
   }
   const sent = outbound;
@@ -933,11 +925,10 @@ export async function sendMail(
         if (payload.text !== text || payload.html !== html) {
           const originalKey = storedBody!.bodyR2Key;
           const actualBody = await storeMailBody(env, payload.text, payload.html);
-          const updateBody = db.update(messages).set(actualBody).where(eq(messages.id, sent.id));
-          if (originalKey) await db.batch([
-            db.insert(storageCleanupJobs).values({ r2Key: originalKey }).onConflictDoNothing(), updateBody,
-          ]);
-          else await updateBody;
+          const updateBody = d1Statement(env, db.update(messages).set(actualBody).where(eq(messages.id, sent.id)));
+          // 换下来的原正文没人再引用，与改写同一事务登记清理
+          if (originalKey) await env.db.batch([updateBody, cleanupJobStatement(env, [originalKey])]);
+          else await updateBody.run();
           storedBody = actualBody;
         }
         const rawFor = await prepareOutboundMime(env, {
@@ -976,7 +967,7 @@ export async function sendMail(
           if (recipient.rejected) throw new Error(recipient.rejected);
           ownerIds = recipient.ownerIds;
           body = await storeMailBody(env, text, html, undefined, view);
-          const insertMessage = db.insert(messages).values({
+          const statements = [d1Statement(env, db.insert(messages).values({
             direction: 'inbound', address: target, domain: getEmailDomain(target),
             fromAddress: from.address, fromName: from.displayName,
             recipients: { to: recipients.to, cc: recipients.cc, bcc: [] }, replyTo: replyToAddresses,
@@ -984,22 +975,38 @@ export async function sendMail(
             subject: req.subject, preview, ...body, verificationCode: code, verificationLink,
             messageId: outgoingMessageId, ...thread, status: 'received',
             sendChannel: 'internal', isRead: false, size, createdAt: new Date(),
-          }).returning({ id: messages.id });
+          }).returning({ id: messages.id }))];
           if (outboundAtts.length) {
             // D1 batch 是事务：附件引用失败时收件副本也回滚，不能把缺附件的邮件报成已送达。
             // 附件行引用同一批对象（不复制、不读内容），内联图的 content_id/disposition 一并保留
-            const [inserted] = await db.batch([insertMessage,
-              db.insert(attachmentsTable).values(outboundAtts.map(att => ({
-                messageId: sql`(select id from messages where address = ${target} and message_id = ${outgoingMessageId} and direction = 'inbound' order by id desc limit 1)`,
-                r2Key: att.r2Key, filename: att.filename, mimeType: att.mimeType,
-                size: att.size, contentId: att.contentId, disposition: att.disposition,
-              }))),
-            ]);
-            incoming = inserted[0];
-          } else incoming = await insertMessage.get();
+            statements.push(d1Statement(env, db.insert(attachmentsTable).values(outboundAtts.map(att => ({
+              messageId: sql`(select id from messages where address = ${target} and message_id = ${outgoingMessageId} and direction = 'inbound' order by id desc limit 1)`,
+              r2Key: att.r2Key, filename: att.filename, mimeType: att.mimeType,
+              size: att.size, contentId: att.contentId, disposition: att.disposition,
+            })))));
+          }
+          // 托管域名：与 SMTP 收件同样在落库同一事务里复核读到的那条域名记录仍在、未进入删除，
+          // 撤回时连同附件行一起删掉，本份正文登记清理，按该收件人失败处理
+          let withdrawnAt = -1;
+          if (recipient.hostedId !== null) {
+            // 按本次随机的 Message-ID 定位刚插入的副本；一元 + 压掉地址索引，不读这个地址的全部邮件
+            const withdraw = hostedWithdrawStatements(env, {
+              where: `messages.message_id = ? AND +messages.address = ? AND messages.direction = 'inbound'`,
+              params: [outgoingMessageId, target],
+            }, recipient.hostedId, getEmailDomain(target), outboundAtts.length > 0);
+            withdrawnAt = statements.length + withdraw.length - 1;
+            statements.push(...withdraw, cleanupJobStatement(env, [body.bodyR2Key]));
+          }
+          const results = await env.db.batch<{ id: number }>(statements);
+          if (results[withdrawnAt]?.results.length) {
+            record({ address: target, status: 'failed', error: '收件域名已停用' });
+            continue;
+          }
+          const row = results[0]?.results[0];
+          incoming = row && { id: Number(row.id) };
           if (!incoming) throw new Error('站内收件落库未返回 id');
         } catch (error) {
-          if (!incoming && body?.bodyR2Key) await queueObjectCleanup(env, [body.bodyR2Key]);
+          if (!incoming) await queueCleanup(env, [body?.bodyR2Key]);
           record({ address: target, status: 'failed', error: errorText(error) });
           continue;
         }

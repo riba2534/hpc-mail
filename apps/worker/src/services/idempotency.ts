@@ -23,7 +23,7 @@ export interface IdempotencyHandle {
 
 /** 占位后超过这么久仍未绑定发件行，视为执行已中断（与草稿发送租约同一时长）：一定没有外发，可以回收 */
 export const IDEMPOTENCY_PENDING_STALE_MS = 15 * 60 * 1000;
-const STALE_DETAIL = '发送中断（超过 15 分钟未绑定发件行），未外发';
+const STALE_DETAIL = `发送中断（超过 ${IDEMPOTENCY_PENDING_STALE_MS / 60_000} 分钟未绑定发件行），未外发`;
 
 export type IdempotencyStart =
   | { kind: 'owner'; handle: IdempotencyHandle | null }
@@ -200,14 +200,20 @@ export async function failIdempotentSend(
 }
 
 /**
+ * 超时未绑定的占位转 failed（导出供 EXPLAIN 回归）。?1 说明、?2 当前时间、?3 超时界限。
+ * 走 idx_idempotency_pending_unbound（pending 且未绑定的部分索引，按 updated_at），正常时读 0 行；
+ * 状态写成字面量才能匹配部分索引。created_at 不晚于 updated_at（占位时同时写入），条件保留
+ */
+export const RECLAIM_STALE_IDEMPOTENCY_SQL = `UPDATE idempotency_records INDEXED BY idx_idempotency_pending_unbound
+  SET status = 'failed', error_detail = ?1, updated_at = ?2
+  WHERE status = 'pending' AND message_id IS NULL AND updated_at < ?3 AND created_at < ?3`;
+
+/**
  * 每 5 分钟回收超时未绑定的占位：进程在绑定发件行之前被终止（内存或 CPU 超限、请求取消）时没走到 failIdempotentSend，
  * 记录会一直是 pending，同 Key 重试永远 409。条件带「未绑定」，一定没有外发；转 failed 后同内容重试照常收回，
- * 旧执行迟到的绑定按 status 落空。created_at 不晚于 updated_at（占位时同时写入），一并作为条件走 idx_idempotency_created
+ * 旧执行迟到的绑定按 status 落空
  */
 export async function reclaimStaleIdempotency(env: Env, now = Date.now()): Promise<number> {
-  const result = await createDb(env).update(idempotencyRecords)
-    .set({ status: 'failed', errorDetail: STALE_DETAIL, updatedAt: new Date(now) })
-    .where(and(stalePending(now), lt(idempotencyRecords.createdAt, new Date(now - IDEMPOTENCY_PENDING_STALE_MS))))
-    .run();
+  const result = await env.db.prepare(RECLAIM_STALE_IDEMPOTENCY_SQL).bind(STALE_DETAIL, now, now - IDEMPOTENCY_PENDING_STALE_MS).run();
   return result.meta.changes ?? 0;
 }

@@ -7,6 +7,7 @@ import { hashPassword } from '../lib/password.js';
 import type { Env, ExecCtx } from '../types.js';
 import { revokeAllApiKeysQuery } from './api-key.js';
 import { avatarUrl } from './avatar.js';
+import { draftPurgeStatements } from './drafts.js';
 import { getSettingsFresh } from './setting.js';
 import { releaseDrafts } from './upload.js';
 
@@ -225,11 +226,9 @@ export async function deleteUser(env: Env, actingUserId: number, id: number, ctx
       // 未完成的分片上传没有对象可删，事务提交后逐个 abort
       env.db.prepare(`SELECT r2_key, upload_id FROM draft_attachments
         WHERE user_id = ? AND status = 'uploading' AND upload_id IS NOT NULL`).bind(id),
-      // 草稿正文与草稿附件的对象登记清理台账，与删行同一事务；清理器删除前按引用复核，仍被发件行等引用的不删
-      env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key)
-        SELECT body_r2_key FROM drafts WHERE user_id = ? AND body_r2_key IS NOT NULL`).bind(id),
+      // 草稿正文与上传附件（含没放进草稿的）的对象登记清理台账，与删行同一事务；清理器删除前按引用复核，仍被发件行等引用的不删
+      ...draftPurgeStatements(env, 'user_id = ?', [id]),
       ...releaseDrafts(env, 'user_id = ?', [id]),
-      env.db.prepare('DELETE FROM drafts WHERE user_id = ?').bind(id),
       env.db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(id),
       // 投递按端点索引删（投递的 user_id 与端点所有者相同，没有单独的索引）
       env.db.prepare('DELETE FROM webhook_deliveries WHERE endpoint_id IN (SELECT id FROM webhook_endpoints WHERE user_id = ?)').bind(id),

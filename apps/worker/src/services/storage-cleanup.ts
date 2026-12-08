@@ -8,14 +8,35 @@ export const CLEANUP_RETRY_AFTER_MS = 30 * 60_000;
 
 /**
  * 对象仍被引用：附件行、正文溢出、原始 .eml、90 天外链、尚未发送的上传附件（发信直接引用草稿对象）或服务端草稿的正文。
- * 每个子查询各走自己的 r2_key 索引。收件链路登记本次尝试写入的对象时用同一口径跳过仍被引用的。
+ * 每个子查询各走自己的 r2_key 索引。cleanupJobStatement 登记时用同一口径跳过仍被引用的。
  */
-export const referencedSql = (key: string) => `(EXISTS (SELECT 1 FROM attachments WHERE attachments.r2_key = ${key})
+const referencedSql = (key: string) => `(EXISTS (SELECT 1 FROM attachments WHERE attachments.r2_key = ${key})
   OR EXISTS (SELECT 1 FROM messages WHERE messages.body_r2_key = ${key})
   OR EXISTS (SELECT 1 FROM messages WHERE messages.raw_r2_key = ${key})
   OR EXISTS (SELECT 1 FROM external_attachment_links WHERE external_attachment_links.r2_key = ${key})
   OR EXISTS (SELECT 1 FROM draft_attachments WHERE draft_attachments.r2_key = ${key})
   OR EXISTS (SELECT 1 FROM drafts WHERE drafts.body_r2_key = ${key}))`;
+
+/**
+ * 写入方登记自己写过、可能没被引用的对象（空值跳过）：此刻仍被引用的不登记（与清理同一口径），
+ * 可与写入方的改动合进同一个 batch、放在改动之后。写入方从不复用登记过的对象名（见 storage.ts 的 attemptSuffix），
+ * 登记后不会误删之后写入的对象；清理时仍按引用复核。created_at 取默认值，即刻可领取。
+ */
+export function cleanupJobStatement(env: Env, keys: readonly (string | null | undefined)[]): D1PreparedStatement {
+  return env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key)
+    SELECT json_each.value FROM json_each(?1) WHERE NOT ${referencedSql('json_each.value')}`)
+    .bind(JSON.stringify(keys.filter(Boolean)));
+}
+
+/**
+ * 失败路径的登记（写入结果不明时也只登记）：尽力而为，D1 同样出错时只记日志（对象留在 R2），
+ * 调用方照常抛出原错误。没有要登记的对象时不发请求。
+ */
+export async function queueCleanup(env: Env, keys: readonly (string | null | undefined)[]): Promise<void> {
+  if (!keys.some(Boolean)) return;
+  try { await cleanupJobStatement(env, keys).run(); }
+  catch (error) { console.error('R2 对象清理登记失败:', error); }
+}
 
 /** 对象在有效的投递或搬迁租约里（now 为当前时间的占位符） */
 const leasedSql = (key: string, now: string) => `EXISTS (SELECT 1 FROM delivery_object_leases

@@ -8,7 +8,7 @@ import { createDb } from '../db/client.js';
 import { attachments as attachmentsTable, messages } from '../db/schema.js';
 import { inboundAuth, type AuthSource } from '../lib/auth-results.js';
 import { d1Statement } from '../lib/d1.js';
-import { getEmailDomain, getNameFromEmail, normalizeEmail } from '../lib/email-address.js';
+import { cleanHeaderPhrase, getEmailDomain, getNameFromEmail, normalizeEmail } from '../lib/email-address.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { runLimited } from '../lib/concurrency.js';
 import { mailText } from '../lib/text.js';
@@ -27,11 +27,13 @@ import { bumpCounter, dayWindow } from './rate-counter.js';
 import { getSettings } from './setting.js';
 import { bodyBytes, D1_BODY_LIMIT, storeMailBody } from './mail-body.js';
 import { forwardReceivedMail } from './forwarding.js';
-import { HOSTED_AUTO_CLAIM_SQL, HOSTED_STATUS_SQL, NOTIFY_OWNER_IDS_SQL, hostedRejectReason } from './mailbox.js';
+import {
+  HOSTED_AUTO_CLAIM_SQL, HOSTED_STATUS_SQL, NOTIFY_OWNER_IDS_SQL, hostedRejectReason, hostedWithdrawStatements,
+} from './mailbox.js';
 import { enqueueMailNotifications } from './notification-jobs.js';
 import { consumeCanaryMail } from './ops-probe.js';
 import { attachmentKey, attemptSuffix, bodyKey, getExt, putObject, sha256Hex16 } from './storage.js';
-import { referencedSql } from './storage-cleanup.js';
+import { cleanupJobStatement, queueCleanup } from './storage-cleanup.js';
 
 /** 未认领 catch-all 转发必须按稳定主体限额，不能让随机 local-part 刷新额度。 */
 const DAILY_AI_EXTRACT_LIMIT = 500;
@@ -185,22 +187,6 @@ export async function handleInbound(
 }
 
 /**
- * 本次尝试写入的对象里没被引用的登记清理（引用口径同 storage-cleanup）：落库被拒或失败、并发重复投递、
- * 附件上传期间邮件被永久删除。对象名带本次尝试的后缀，之后的投递与修复不会再写同名对象，登记后不会误删它们。
- */
-function releaseStatement(env: Env, keys: (string | null)[]): D1PreparedStatement {
-  return env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key)
-    SELECT json_each.value FROM json_each(?1) WHERE NOT ${referencedSql('json_each.value')}`)
-    .bind(JSON.stringify(keys.filter(Boolean)));
-}
-
-/** 失败路径的登记：尽力而为，D1 同样出错时只记日志（对象留在 R2），调用方照常抛出原错误 */
-async function releaseAttempt(env: Env, keys: (string | null)[]): Promise<void> {
-  try { await releaseStatement(env, keys).run(); }
-  catch (error) { console.error('入站对象登记清理失败:', error); }
-}
-
-/**
  * 修复改写原文与正文指针之前，行上现有的对象（此前某次尝试写入的）登记清理；与改写同一事务，
  * 登记的是改写那一刻行上的对象名。清理时仍按引用复核。
  */
@@ -232,11 +218,6 @@ function insertAttachmentsStatement(env: Env, messageId: number, rows: Attachmen
     WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?1${repairableOnly ? ` AND ${REPAIRABLE_SQL}` : ''})
       AND NOT EXISTS (SELECT 1 FROM attachments WHERE message_id = ?1)`)
     .bind(messageId, JSON.stringify(rows));
-}
-
-/** 显示名里的 CR/LF 等控制字符换成空格：入库后会被回复、转发拿去当邮件头的显示名 */
-function cleanDisplayName(value: string): string {
-  return value.replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, ' ').trim().slice(0, 512);
 }
 
 /**
@@ -284,7 +265,8 @@ async function receiveInbound(
   const toAddress = normalizeEmail(message.to);
   const domain = getEmailDomain(toAddress);
   const fromAddress = normalizeEmail(email.from?.address);
-  const fromName = cleanDisplayName(email.from?.name || getNameFromEmail(fromAddress));
+  // 显示名入库后会被回复、转发拿去当邮件头的显示名：控制字符先折叠成空格
+  const fromName = cleanHeaderPhrase(email.from?.name || getNameFromEmail(fromAddress)).slice(0, 512);
   // 只采信 Cloudflare 加在最上方的 Authentication-Results，纯字符串解析，不增加往返
   const { auth, source: authSource } = inboundAuth(email.headers ?? [], fromAddress);
   trace.auth = authSource;
@@ -391,7 +373,7 @@ async function receiveInbound(
     ]);
   } catch (error) {
     // 两次写入可能已成功一个
-    await releaseAttempt(env, [rawR2Key, bodyKey(bodySeed)]);
+    await queueCleanup(env, [rawR2Key, bodyKey(bodySeed)]);
     throw error;
   }
   const { bodyText, bodyHtml, bodyR2Key } = stored;
@@ -420,7 +402,7 @@ async function receiveInbound(
       await env.db.batch([replacedObjectsStatement(env, duplicate.id), d1Statement(env, db.update(messages)
         .set({ bodyText, bodyHtml, bodyR2Key, rawR2Key, replyTo, notifyOwnerIds: ownerIds }).where(eq(messages.id, duplicate.id)))]);
     } catch (error) {
-      await releaseAttempt(env, [rawR2Key, bodyR2Key]);
+      await queueCleanup(env, [rawR2Key, bodyR2Key]);
       throw error;
     }
     inserted = { id: duplicate.id };
@@ -454,12 +436,11 @@ async function receiveInbound(
       createdAt: new Date(),
     }).returning({ id: messages.id }));
     // 托管域名：插入与复核同一事务，前置读取的那条域名记录已不在或进入删除时撤回这一行、拒收，
-    // 本次写入的原文与正文一并登记清理。否则删除流程可能已清空该域并删掉记录，晚到的这封信成了没人回收的孤儿
+    // 本次写入的原文与正文一并登记清理（见 hostedWithdrawStatements）
     const results = await env.db.batch(lookup.hostedId === null ? [insert] : [
       insert,
-      env.db.prepare(`DELETE FROM messages WHERE ingest_key = ?1 AND NOT EXISTS (SELECT 1 FROM hosted_domains
-        WHERE id = ?2 AND domain = ?3 AND status <> 'deleting') RETURNING id`).bind(ingestKey, lookup.hostedId, domain),
-      releaseStatement(env, [rawR2Key, bodyR2Key]),
+      ...hostedWithdrawStatements(env, { where: 'messages.ingest_key = ?', params: [ingestKey] }, lookup.hostedId, domain),
+      cleanupJobStatement(env, [rawR2Key, bodyR2Key]),
     ]);
     if (results[1]?.results.length) {
       message.setReject('收件域名已停用');
@@ -475,7 +456,7 @@ async function receiveInbound(
       .where(eq(messages.ingestKey, ingestKey))
       .get();
     if (!raced || raced.status === 'received' || raced.status === 'degraded') {
-      await releaseAttempt(env, [rawR2Key, bodyR2Key]);
+      await queueCleanup(env, [rawR2Key, bodyR2Key]);
       if (!raced) throw error;
       return 'duplicate';
     }
@@ -515,7 +496,7 @@ async function receiveInbound(
         ({ row, att }) => putObject(env, row.r2Key, att.content, att.mimeType));
       // batch 是事务：附件行写入失败时状态切换一并回滚，邮件保持 pending
       const [, marked] = await env.db.batch([insertAttachmentsStatement(env, messageId, rows, pendingRecovery), markComplete(),
-        releaseStatement(env, attemptKeys)]);
+        cleanupJobStatement(env, attemptKeys)]);
       completed = (marked?.results.length ?? 0) > 0;
     } catch (e) {
       console.error('附件入库失败:', e);
@@ -525,14 +506,14 @@ async function receiveInbound(
         await env.db.batch([
           d1Statement(env, db.update(messages).set({ status: 'pending', errorDetail: '附件保存失败，等待投递重试恢复' })
             .where(and(eq(messages.id, messageId), eq(messages.status, 'pending')))),
-          releaseStatement(env, attemptKeys),
+          cleanupJobStatement(env, attemptKeys),
         ]);
       } catch (updateError) { console.error('附件降级状态保存失败:', updateError); }
       throw e;
     }
     trace.ms.attachments = Date.now() - attachmentsStarted;
   } else {
-    const [marked] = await env.db.batch([markComplete(), releaseStatement(env, [rawR2Key, bodyR2Key])]);
+    const [marked] = await env.db.batch([markComplete(), cleanupJobStatement(env, [rawR2Key, bodyR2Key])]);
     completed = (marked?.results.length ?? 0) > 0;
   }
   // 并发修复只有将 pending 原子转为完整状态的一方执行转发与通知。

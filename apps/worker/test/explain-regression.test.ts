@@ -11,6 +11,7 @@ import { purgeStatements } from '../src/services/message-lifecycle.js';
 import { DUE_DRAFTS_CLAIM_SQL, STALE_DRAFTS_SQL } from '../src/services/drafts.js';
 import { CLEANUP_JOBS_SQL } from '../src/services/storage-cleanup.js';
 import { NOTIFICATION_CLEANUP_SQL, NOTIFICATION_REPAIR_SQL } from '../src/services/notification-jobs.js';
+import { RECLAIM_STALE_IDEMPOTENCY_SQL } from '../src/services/idempotency.js';
 import { TRIM_SESSIONS_SQL } from '../src/services/session.js';
 import { anyOnboardingSql, hostedTakenSql, onboardingActiveSql } from '../src/services/domain-occupancy.js';
 import { syncDueOnboarding } from '../src/services/system-domain.js';
@@ -888,7 +889,7 @@ describe('执行计划回归：托管域名巡检领取', () => {
   });
 });
 
-describe('执行计划回归：通知补录、终态清理与会话上限', () => {
+describe('执行计划回归：通知补录、终态清理、会话上限与幂等占位回收', () => {
   const plan = async (query: string, params: unknown[]) =>
     (await env.db.prepare(`EXPLAIN QUERY PLAN ${query}`).bind(...params).all<{ detail: string }>()).results.map((row) => row.detail).join(' | ');
 
@@ -904,10 +905,16 @@ describe('执行计划回归：通知补录、终态清理与会话上限', () =
     expect(cleanup).not.toMatch(/SCAN notification_jobs\b/);
   });
 
-  it('登录时吊销超出上限的会话只按 idx_sessions_user 读这个用户的会话', async () => {
+  it('登录时吊销超出上限的会话只按 idx_sessions_user_live 读这个用户未吊销的会话，保留名单按索引倒序、不另排序', async () => {
     const trim = await plan(TRIM_SESSIONS_SQL, [1, 'sid', Date.now(), 50]);
-    expect(trim).toMatch(/^SEARCH sessions USING INDEX idx_sessions_user \(user_id=\?\)/);
-    expect(trim).toContain('SEARCH kept USING INDEX idx_sessions_user (user_id=?)');
-    expect(trim).not.toMatch(/SCAN (sessions|kept|fresh)\b/);
+    expect(trim).toMatch(/^SEARCH sessions USING INDEX idx_sessions_user_live \(user_id=\?\)/);
+    expect(trim).toContain('SEARCH kept USING INDEX idx_sessions_user_live (user_id=?)');
+    expect(trim).not.toMatch(/SCAN (sessions|kept|fresh)\b|TEMP B-TREE/);
+  });
+
+  it('超时幂等占位回收只走 pending 且未绑定的部分索引，按 updated_at 取区间', async () => {
+    const reclaim = await plan(RECLAIM_STALE_IDEMPOTENCY_SQL, ['stale', Date.now(), Date.now() - 15 * 60_000]);
+    expect(reclaim).toContain('SEARCH idempotency_records USING INDEX idx_idempotency_pending_unbound (updated_at<?)');
+    expect(reclaim).not.toMatch(/SCAN idempotency_records\b/);
   });
 });

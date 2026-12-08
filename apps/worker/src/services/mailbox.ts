@@ -896,6 +896,29 @@ export const HOSTED_SEND_CLAIM_SQL = `INSERT OR IGNORE INTO mailboxes (address, 
 export const HOSTED_STATUS_SQL = `SELECT id, status, EXISTS (SELECT 1 FROM mailboxes WHERE address = ?1) AS claimed
   FROM hosted_domains WHERE domain = ?2`;
 
+/**
+ * 托管域名收件落库的复核（SMTP 收件与站内投递共用），与插入同一事务、排在插入之后：前置读取的那条托管记录
+ * （hostedId，HOSTED_STATUS_SQL 读到的）已不在或进入删除时，删掉 row 选中的刚插入的邮件，最后一条 RETURNING id
+ * 有行即已撤回，调用方拒收并登记本次写入的对象清理。否则删除流程可能已清空该域并删掉记录，晚到的信成了
+ * 没人回收的孤儿，还会挡住该域名以后重新添加（添加前要求本站没有该域的邮件）。
+ * row.where 只用匿名 ? 占位；附件行与邮件同批插入时传 withAttachments，先撤回这封邮件的附件行。
+ */
+export function hostedWithdrawStatements(
+  env: Env,
+  row: { where: string; params: unknown[] },
+  hostedId: number,
+  domain: string,
+  withAttachments = false,
+): D1PreparedStatement[] {
+  const gone = `NOT EXISTS (SELECT 1 FROM hosted_domains
+    WHERE hosted_domains.id = ? AND hosted_domains.domain = ? AND hosted_domains.status <> 'deleting')`;
+  return [
+    ...(withAttachments ? [env.db.prepare(`DELETE FROM attachments
+      WHERE message_id IN (SELECT id FROM messages WHERE ${row.where}) AND ${gone}`).bind(...row.params, hostedId, domain)] : []),
+    env.db.prepare(`DELETE FROM messages WHERE ${row.where} AND ${gone} RETURNING id`).bind(...row.params, hostedId, domain),
+  ];
+}
+
 /** 托管域名的拒收原因：未生效、已停用，或地址数已达上限而新地址没能认领；其余返回 null */
 export function hostedRejectReason(result: D1Result | undefined): string | null {
   const row = result?.results?.[0] as { status?: HostedDomainStatus; claimed?: number } | undefined;
@@ -906,8 +929,13 @@ export function hostedRejectReason(result: D1Result | undefined): string | null 
   return Number(row.claimed) ? null : '收件域名的地址数已达上限';
 }
 
-/** 站内投递的收件归属：托管域名停用则拒收；未认领地址先归域名所有者，再结算通知归属，一次往返 */
-export async function resolveDeliveryOwners(env: Env, address: string): Promise<{ rejected: string | null; ownerIds: number[] }> {
+/**
+ * 站内投递的收件归属：托管域名停用则拒收；未认领地址先归域名所有者，再结算通知归属，一次往返。
+ * hostedId 是读到的托管记录 id（非托管域名为 null），落库时用 hostedWithdrawStatements 复核
+ */
+export async function resolveDeliveryOwners(env: Env, address: string): Promise<{
+  rejected: string | null; ownerIds: number[]; hostedId: number | null;
+}> {
   const domain = address.slice(address.lastIndexOf('@') + 1);
   const [, status, owners] = await env.db.batch([
     env.db.prepare(HOSTED_AUTO_CLAIM_SQL).bind(address, domain),
@@ -915,6 +943,11 @@ export async function resolveDeliveryOwners(env: Env, address: string): Promise<
     env.db.prepare(NOTIFY_OWNER_IDS_SQL).bind(address),
   ]);
   const rejected = hostedRejectReason(status);
-  return { rejected, ownerIds: rejected ? [] : (owners?.results ?? []).map((row) => Number((row as { id: number }).id)) };
+  const hosted = status?.results?.[0] as { id: number } | undefined;
+  return {
+    rejected,
+    ownerIds: rejected ? [] : (owners?.results ?? []).map((row) => Number((row as { id: number }).id)),
+    hostedId: hosted ? Number(hosted.id) : null,
+  };
 }
 

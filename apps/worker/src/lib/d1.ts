@@ -29,3 +29,18 @@ export function d1Statement(env: { db: D1Database }, query: { toSQL(): { sql: st
   const { sql, params } = query.toSQL();
   return env.db.prepare(sql).bind(...params);
 }
+
+/**
+ * 分批删除：run 删一批并返回删除条数，一批删满（达到 batch）就接着删下一批，直到删不满或用完时长。
+ * 每批的选取条件写在删除语句里，删除时才判断，不会误删读取之后状态变化的行
+ */
+export async function deleteInBatches(run: () => Promise<number>, batch: number, budgetMs = 5_000): Promise<number> {
+  const deadline = Date.now() + budgetMs;
+  let deleted = 0;
+  do {
+    const changes = await run();
+    deleted += changes;
+    if (changes < batch) break;
+  } while (Date.now() < deadline);
+  return deleted;
+}

@@ -18,6 +18,7 @@ import {
 } from '@hpc-mail/shared';
 import { runLimited } from '../lib/concurrency.js';
 import { bytesToHex } from '../lib/crypto.js';
+import { deleteInBatches } from '../lib/d1.js';
 import { getEmailDomain, normalizeEmail } from '../lib/email-address.js';
 import { AppError } from '../lib/errors.js';
 import { decodeCursor, toPage } from '../lib/pagination.js';
@@ -634,20 +635,12 @@ async function notifyEndpointDisabled(env: Env, endpoint: EndpointRow, lastError
   }
 }
 
-/** 每日清理每批删除的条数与单轮时长 */
+/** 每日清理每批删除的条数 */
 const CLEANUP_BATCH = 1000;
-const CLEANUP_BUDGET_MS = 5_000;
 
 /** 定时清理：终态投递保留 30 天；一批删满就接着删下一批，直到清完或用完时长（终态与期限在删除语句里判断） */
-export async function cleanupWebhookDeliveries(env: Env, retentionDays = 30, budgetMs = CLEANUP_BUDGET_MS): Promise<number> {
+export async function cleanupWebhookDeliveries(env: Env, retentionDays = 30): Promise<number> {
   const before = Date.now() - retentionDays * 86_400_000;
-  const deadline = Date.now() + budgetMs;
-  let deleted = 0;
-  do {
-    const changes = (await env.db.prepare(`DELETE FROM webhook_deliveries WHERE id IN (SELECT id FROM webhook_deliveries
-      WHERE status IN ('succeeded', 'failed') AND created_at < ? LIMIT ?)`).bind(before, CLEANUP_BATCH).run()).meta.changes ?? 0;
-    deleted += changes;
-    if (changes < CLEANUP_BATCH) break;
-  } while (Date.now() < deadline);
-  return deleted;
+  return deleteInBatches(async () => (await env.db.prepare(`DELETE FROM webhook_deliveries WHERE id IN (SELECT id FROM webhook_deliveries
+    WHERE status IN ('succeeded', 'failed') AND created_at < ? LIMIT ?)`).bind(before, CLEANUP_BATCH).run()).meta.changes ?? 0, CLEANUP_BATCH);
 }
