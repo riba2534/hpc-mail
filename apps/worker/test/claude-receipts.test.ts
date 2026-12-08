@@ -597,3 +597,37 @@ describe('收据补全遇到持续读不出的全文', () => {
     expect(progress).toMatchObject({ retryId: 0, retries: 0 });
   });
 });
+
+describe('补全有自己的 R2 额度', () => {
+  it('回填把本轮 R2 额度用满（历史预览里没有卡尾号）时，补全仍能读全文推进', async () => {
+    const domain = domainOf();
+    const last = await env.db.prepare('SELECT coalesce(max(id), 0) AS id FROM claude_receipts').first<{ id: number }>();
+    await env.db.prepare('DELETE FROM settings WHERE key = ?').bind(RECEIPT_FILL_PROGRESS_KEY).run();
+    await env.db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
+      .bind(RECEIPT_FILL_PROGRESS_KEY, JSON.stringify({ cursor: last!.id, recorded: 0, caughtUp: false, updatedAt: 0 })).run();
+    // 待补全的收据：原邮件没有认证结果（回填不采），全文在 R2
+    await env.r2.put('body/receipt-own-budget.json', JSON.stringify({ text: SAMPLE.replace('with - 4242', 'with - 5151'), html: '' }));
+    const source = (await db.insert(messages).values({ address: `own@${domain}`, domain, direction: 'inbound', status: 'received',
+      fromAddress: INVOICE, subject: 'Your receipt from Anthropic, PBC', bodyText: 'Receipt from Anthropic',
+      bodyR2Key: 'body/receipt-own-budget.json' }).returning().get())!;
+    await db.insert(claudeReceipts).values({ messageId: source.id, address: `own@${domain}`, domain, receivedAt: new Date(),
+      subject: 'Your receipt', amountCents: 10_000, currency: 'USD', cardLast4: null });
+
+    // 回填待采的历史收据比单轮 R2 额度多：每封的预览都缺卡尾号，都要读全文
+    await env.r2.put('body/receipt-backfill.json', JSON.stringify({ text: SAMPLE, html: '' }));
+    const old = new Date(Date.now() - 2 * HOUR);
+    const backlog = [];
+    for (let i = 0; i < 12; i++) {
+      backlog.push(await receive(`backlog${i}@${domain}`, { createdAt: old, bodyText: 'Receipt from Anthropic, PBC $100.00 Paid on November 17, 2026',
+        bodyR2Key: 'body/receipt-backfill.json' }));
+    }
+    await setProgress({ cursor: backlog[0]!.id - 1 });
+
+    await backfillClaudeReceipts(env);
+    const recorded = await receiptsOf(backlog.map((mail) => mail.id));
+    // 回填照旧受额度限制，没采完的留给下一轮
+    expect(recorded.size).toBeGreaterThan(0);
+    expect(recorded.size).toBeLessThan(backlog.length);
+    expect((await receiptsOf([source.id])).get(source.id)).toMatchObject({ cardLast4: '5151' });
+  });
+});
