@@ -12,7 +12,7 @@ import { claimMailbox, releaseMailbox } from '../src/services/mailbox.js';
 import { getMessageDetail, getThread, listMessages, purgeMessages, restoreMessages } from '../src/services/message.js';
 import { getSettingsFresh, updateSettings } from '../src/services/setting.js';
 import { runScheduled } from '../src/services/scheduled.js';
-import { processStorageCleanup, expireDeliveryObjectLeases } from '../src/services/storage-cleanup.js';
+import { CLEANUP_RETRY_AFTER_MS, processStorageCleanup, expireDeliveryObjectLeases } from '../src/services/storage-cleanup.js';
 import { consumeDraftAttachments } from '../src/services/upload.js';
 import type { Env } from '../src/types.js';
 
@@ -87,7 +87,10 @@ describe('mail functional safety regressions', () => {
     expect(await purgeMessages(broken, s.viewer, [s.id])).toBe(1);
     expect(await s.db.select().from(storageCleanupJobs).where(eq(storageCleanupJobs.r2Key, s.key)).get()).toBeDefined();
     expect(await env.r2.get(s.key)).not.toBeNull();
+    // 删除失败后按退避推后，到点才会再次领取
     await processStorageCleanup(env);
+    expect(await env.r2.get(s.key)).not.toBeNull();
+    await processStorageCleanup(env, 100, Date.now() + CLEANUP_RETRY_AFTER_MS + 1);
     expect(await env.r2.get(s.key)).toBeNull();
   });
 
