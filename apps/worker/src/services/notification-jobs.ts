@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, lte, sql } from 'drizzle-orm';
 import { normalizeEmail, getEmailDomain } from '../lib/email-address.js';
 import { DEFAULT_USER_NOTIFY_PREFS } from '@hpc-mail/shared';
-import { chunk, d1Statement } from '../lib/d1.js';
+import { chunk, d1Statement, deleteInBatches } from '../lib/d1.js';
 import type { NotificationHealth } from '@hpc-mail/shared';
 export type { NotificationHealth, NotificationDeliveryView } from '@hpc-mail/shared';
 import { createDb } from '../db/client.js';
@@ -356,9 +356,8 @@ export async function retryNotificationJob(env: Env, userId: number, id: number)
   if (!reset.length) throw new AppError('conflict', '通知任务状态已改变');
 }
 
-/** 每日清理每批删除的条数与单轮时长：一批删满就接着删下一批，直到清完或用完时长 */
+/** 每日清理每批删除的条数：一批删满就接着删下一批，直到清完或用完时长（deleteInBatches） */
 const CLEANUP_BATCH = 500;
-const CLEANUP_BUDGET_MS = 5_000;
 /** 保留期外的终态任务删一批（导出供 EXPLAIN 回归）。?1 创建时间上限、?2 批量 */
 export const NOTIFICATION_CLEANUP_SQL = `DELETE FROM notification_jobs WHERE id IN (SELECT id FROM notification_jobs
   WHERE status IN ('succeeded', 'failed', 'skipped', 'unknown') AND created_at < ?1 LIMIT ?2)`;
@@ -367,16 +366,10 @@ export const NOTIFICATION_CLEANUP_SQL = `DELETE FROM notification_jobs WHERE id 
  * 每日清理保留期外的终态任务。选取与删除是同一条语句，终态与期限在删除时判断：
  * 先读出 id 再按 id 删，会误删其间被手动重试重排为 pending 的任务。
  */
-export async function cleanupNotificationJobs(env: Env, retentionDays = 30, budgetMs = CLEANUP_BUDGET_MS): Promise<number> {
+export async function cleanupNotificationJobs(env: Env, retentionDays = 30): Promise<number> {
   const before = Date.now() - Math.max(1, retentionDays) * 86_400_000;
-  const deadline = Date.now() + budgetMs;
-  let deleted = 0;
-  do {
-    const changes = (await env.db.prepare(NOTIFICATION_CLEANUP_SQL).bind(before, CLEANUP_BATCH).run()).meta.changes ?? 0;
-    deleted += changes;
-    if (changes < CLEANUP_BATCH) break;
-  } while (Date.now() < deadline);
-  return deleted;
+  return deleteInBatches(async () => (await env.db.prepare(NOTIFICATION_CLEANUP_SQL).bind(before, CLEANUP_BATCH).run()).meta.changes ?? 0,
+    CLEANUP_BATCH);
 }
 
 /**
