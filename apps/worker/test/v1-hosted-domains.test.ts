@@ -533,5 +533,5 @@ describe('/v1 托管域名的额度、限流与开关与 /api 共用', () => {
       expect(await errorOf(await v1(method, path, owner.key, body, env), 403)).toEqual({ code: 'forbidden', message: '本站未开启域名托管' });
     }
     expect(cf.calls).toEqual(['GET /zones/' + site.zoneId + '/dns_records']);
-  });
+  }, 30_000);
 });

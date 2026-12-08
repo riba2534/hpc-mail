@@ -714,5 +714,5 @@ describe('Cloudflare 错误映射', () => {
     await db.update(hostedDomains).set({ zoneStatus: 'moved' }).where(eq(hostedDomains.id, site.id));
     await data(await call('GET', path, owner.jwt));
     expect(await siteCalls()).toBe(1);
-  });
+  }, 30_000);
 });

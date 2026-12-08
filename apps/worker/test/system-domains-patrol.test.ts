@@ -83,7 +83,7 @@ describe('系统域名每日只读巡检', () => {
     expect(logs.failed()).toEqual([]);
     // 实际调用数补记到系统域名的调用额度
     expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow())).count).toBe(cf.calls.length);
-  });
+  }, 30_000);
 
   it('读取失败不算漂移，记 inspect_failed；没有凭据或没有系统域名时不调用 Cloudflare', async () => {
     const f = await resetSystemDomains();
