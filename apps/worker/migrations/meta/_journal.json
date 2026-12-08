@@ -239,6 +239,13 @@
       "when": 1795420800005,
       "tag": "0034_disable_automatic_ai_code",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1795420800006,
+      "tag": "0035_hosted_domain_pending_since",
+      "breakpoints": true
     }
   ]
 }

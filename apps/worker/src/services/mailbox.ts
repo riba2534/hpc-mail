@@ -1,5 +1,5 @@
 import {
-  HOSTED_DOMAIN_USABLE_STATUSES,
+  HOSTED_DOMAIN_USABLE_STATUSES, RESERVED_USERNAMES,
   type BatchClaimMailboxResult, type ClaimMailboxRequest, type ClaimPlanStrategy, type HostedDomainStatus, type Mailbox, type MailboxAvailability,
   type MailboxTransferResult, type MailboxUnavailableReason, type Page, type Role, type TransferMailboxRequest,
 } from '@hpc-mail/shared';
@@ -665,6 +665,8 @@ export async function transferMailbox(
   if (!row) throw new AppError('not_found', '邮箱不存在');
   const target = await db.select().from(users).where(eq(users.id, req.userId)).get();
   if (!target) throw new AppError('not_found', '目标用户不存在');
+  // 系统保留用户（CI 冒烟账号）认领了邮箱会让部署前的冒烟账号检查失败
+  if (RESERVED_USERNAMES.includes(target.username)) throw new AppError('validation_failed', '不能过户给系统保留用户');
   if (target.status !== 'active') throw new AppError('validation_failed', '只能过户给启用中的用户');
   const resultFor = async (box: MailboxRow, transferred: boolean, revokedShares = 0): Promise<MailboxTransferResult> => {
     const count = await db.select({ value: sql<number>`COUNT(*)` }).from(messages).where(eq(messages.address, box.address)).get();
@@ -883,8 +885,8 @@ export const HOSTED_SEND_CLAIM_SQL = `INSERT OR IGNORE INTO mailboxes (address, 
   SELECT ?1, ?2, user_id, '' FROM hosted_domains WHERE domain = ?2 AND user_id = ?3
     AND status IN (${USABLE_HOSTED_SQL}) AND sending_status = 'ready'`;
 
-/** 收件域名的托管状态与该地址是否已有主人（?1 = 收件地址，?2 = 域名）；非托管域名无结果 */
-export const HOSTED_STATUS_SQL = `SELECT status, EXISTS (SELECT 1 FROM mailboxes WHERE address = ?1) AS claimed
+/** 收件域名的托管记录 id、状态与该地址是否已有主人（?1 = 收件地址，?2 = 域名）；非托管域名无结果 */
+export const HOSTED_STATUS_SQL = `SELECT id, status, EXISTS (SELECT 1 FROM mailboxes WHERE address = ?1) AS claimed
   FROM hosted_domains WHERE domain = ?2`;
 
 /** 托管域名的拒收原因：未生效、已停用，或地址数已达上限而新地址没能认领；其余返回 null */

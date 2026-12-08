@@ -260,7 +260,7 @@ describe('收件链路 Ack 前往返', () => {
     await expect(handleInbound(incoming(owner.address, raw), failAttachments(), createExecutionContext())).rejects.toThrow('injected R2 failure');
     const row = await createDb(env).select().from(messages).where(eq(messages.subject, 'rt-repair-order')).get();
     expect(row?.status).toBe('pending');
-    expect(row?.rawR2Key).toMatch(/^raw\/[0-9a-f]{64}\.eml$/);
+    expect(row?.rawR2Key).toMatch(/^raw\/[0-9a-f]{64}\.[0-9a-f]{16}\.eml$/);
     expect(await env.r2.head(row!.rawR2Key!)).not.toBeNull();
   });
 

@@ -687,5 +687,32 @@ describe('Cloudflare 错误映射', () => {
     const gone = await f.hosted(owner, 'gone', { zoneId: 'zone-gone' });
     expect(await errorOf(await call('GET', `/hosted-domains/${gone.id}/dns-records`, owner.jwt), 409))
       .toEqual({ code: 'conflict', message: 'Cloudflare 中的域名已不可用，请联系管理员' });
+    // 已被删除的 zone：Cloudflare 返回 400/1001（与 9109 同样按 zone 不可用处理，不当成记录值不合法）
+    for (const method of ['GET', 'POST'] as const) {
+      cf.failNext(method, 400, 1001);
+      const response = method === 'GET' ? await call('GET', path, owner.jwt) : await call('POST', path, owner.jwt, { ...input, name: 'deleted' });
+      expect(await errorOf(response, 409), method).toEqual({ code: 'conflict', message: 'Cloudflare 中的域名已不可用，请联系管理员' });
+    }
+  });
+
+  it('已确认 zone 被删除（zone_status=missing）的域名直接 409，不调用 Cloudflare、不占全站额度', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture(cf);
+    const [owner, admin] = [await f.actor('owner'), await f.actor('admin', 'admin')];
+    const site = await f.hosted(owner, 'missing', { status: 'moved' });
+    await db.update(hostedDomains).set({ zoneStatus: 'missing' }).where(eq(hostedDomains.id, site.id));
+    const path = `/hosted-domains/${site.id}/dns-records`;
+    const gone = { code: 'conflict', message: 'Cloudflare 中该域名的 zone 已被删除，请先在域名详情点「重新接入」' };
+    await awayFromMinuteEdge();
+    expect(await errorOf(await call('GET', path, owner.jwt), 409)).toEqual(gone);
+    expect(await errorOf(await call('POST', path, admin.jwt, { type: 'A', name: 'www', ttl: 1, content: '203.0.113.1' }), 409)).toEqual(gone);
+    expect(await errorOf(await call('DELETE', `${path}/${'0'.repeat(32)}`, owner.jwt), 409)).toEqual(gone);
+    expect(cf.calls).toEqual([]);
+    expect(await siteCalls()).toBe(0);
+
+    // 只是迁走（zone 仍在）的照常读写
+    await db.update(hostedDomains).set({ zoneStatus: 'moved' }).where(eq(hostedDomains.id, site.id));
+    await data(await call('GET', path, owner.jwt));
+    expect(await siteCalls()).toBe(1);
   });
 });

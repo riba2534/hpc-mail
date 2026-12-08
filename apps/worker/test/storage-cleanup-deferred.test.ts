@@ -9,7 +9,7 @@ import { signToken } from '../src/lib/jwt.js';
 import { releaseMailbox } from '../src/services/mailbox.js';
 import { purgeMatchingMessages } from '../src/services/message-lifecycle.js';
 import { createSession } from '../src/services/session.js';
-import { CLEANUP_JOBS_SQL, processStorageCleanup } from '../src/services/storage-cleanup.js';
+import { CLEANUP_JOBS_SQL, CLEANUP_RETRY_AFTER_MS, DELETABLE_SQL, processStorageCleanup } from '../src/services/storage-cleanup.js';
 import { deleteUser } from '../src/services/user.js';
 import type { Env } from '../src/types.js';
 
@@ -197,7 +197,8 @@ describe('台账清理按批判定引用', () => {
 
     const probe = counting();
     expect(await processStorageCleanup(probe.env, 200)).toBe(orphans.length + 4);
-    expect(probe.trips()).toBe(2);
+    // 领取 1 次、R2 删除前复查 1 次、撤销台账 1 次
+    expect(probe.trips()).toBe(3);
     expect(probe.r2Calls).toHaveLength(1);
     expect(probe.r2Calls[0]!.sort()).toEqual([...orphans].sort());
     expect(await stored(orphans)).toBe(0);
@@ -205,7 +206,7 @@ describe('台账清理按批判定引用', () => {
     expect((await db.select().from(storageCleanupJobs)).map((job) => job.r2Key)).toEqual([leased]);
   });
 
-  it('R2 删除失败保留台账并记录错误，恢复后重试成功', async () => {
+  it('R2 删除失败保留台账并记录错误，退避期过后重试成功', async () => {
     const keys = Array.from({ length: 3 }, (_, index) => `retry-${sequence}/${index}`);
     await jobsWith(keys);
     const broken = { ...env, r2: { delete: async () => { throw new Error('R2 temporarily unavailable'); } } } as unknown as Env;
@@ -213,9 +214,81 @@ describe('台账清理按批判定引用', () => {
     const jobs = await db.select().from(storageCleanupJobs).where(inArray(storageCleanupJobs.r2Key, keys));
     expect(jobs.map((job) => job.lastError)).toEqual(keys.map(() => 'R2 cleanup failed; retry scheduled'));
     expect(await stored(keys)).toBe(keys.length);
-    expect(await processStorageCleanup(env)).toBe(keys.length);
+    // 退避期内不再领取
+    expect(await processStorageCleanup(env)).toBe(0);
+    expect(await stored(keys)).toBe(keys.length);
+    expect(await processStorageCleanup(env, 100, Date.now() + CLEANUP_RETRY_AFTER_MS + 1000)).toBe(keys.length);
     expect(await stored(keys)).toBe(0);
     expect(await jobsFor(keys)).toBe(0);
+  });
+
+  it('租约中的对象排在前面也不占名额：SQL 里先排除，后面的孤儿照常删除', async () => {
+    const prefix = `starve-lease-${++sequence}`;
+    const leased = Array.from({ length: 5 }, (_, index) => `${prefix}/leased-${index}`);
+    const orphan = `${prefix}/orphan`;
+    await jobsWith([...leased, orphan]);
+    await db.insert(deliveryObjectLeases).values(leased.map((r2Key) => ({ r2Key, token: 'live', expiresAt: new Date(Date.now() + 60_000) })));
+    expect(await processStorageCleanup(env, leased.length)).toBe(1);
+    expect(await stored([orphan])).toBe(0);
+    expect(await stored(leased)).toBe(leased.length);
+    expect(await jobsFor(leased)).toBe(leased.length);
+  });
+
+  it('反复删除失败的对象退避期内不再领取，排在后面的对象不被饿死', async () => {
+    const prefix = `starve-fail-${++sequence}`;
+    const failing = Array.from({ length: 3 }, (_, index) => `${prefix}/failing-${index}`);
+    const later = `${prefix}/later`;
+    await jobsWith([...failing, later]);
+    const flaky = { ...env, r2: new Proxy(env.r2, { get(target, property) {
+      if (property === 'delete') return async (keys: string | string[]) => {
+        if ([keys].flat().some((key) => failing.includes(key))) throw new Error('R2 rejects these keys');
+        return target.delete(keys);
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === 'function' ? value.bind(target) : value;
+    } }) } as Env;
+    expect(await processStorageCleanup(flaky, failing.length)).toBe(0);
+    expect(await processStorageCleanup(flaky, failing.length)).toBe(1);
+    expect(await stored([later])).toBe(0);
+    expect(await stored(failing)).toBe(failing.length);
+    expect(await jobsFor(failing)).toBe(failing.length);
+  });
+
+  it('领取之后、R2 删除之前对象被重新引用：删除前复查，这一轮不删', async () => {
+    const s = await seed();
+    const key = `recheck-${s.user.id}/body`;
+    await jobsWith([key]);
+    // 领取查询返回之后，另一请求把对象登记为某封邮件的正文
+    const racing = { ...env, db: new Proxy(env.db, { get(target, property) {
+      if (property === 'prepare') return (query: string) => {
+        const statement = target.prepare(query);
+        if (query !== CLEANUP_JOBS_SQL) return statement;
+        return new Proxy(statement, { get(stmt, name) {
+          if (name === 'bind') return (...args: unknown[]) => {
+            const bound = stmt.bind(...args);
+            return new Proxy(bound, { get(inner, method) {
+              if (method === 'all') return async () => {
+                const result = await inner.all();
+                await db.insert(messages).values({ direction: 'inbound', address: s.box.address, domain: 'deferred.test', status: 'received', bodyR2Key: key });
+                return result;
+              };
+              const value = Reflect.get(inner, method);
+              return typeof value === 'function' ? value.bind(inner) : value;
+            } });
+          };
+          const value = Reflect.get(stmt, name);
+          return typeof value === 'function' ? value.bind(stmt) : value;
+        } });
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === 'function' ? value.bind(target) : value;
+    } }) } as Env;
+    await processStorageCleanup(racing);
+    expect(await stored([key])).toBe(1);
+    // 下一轮按引用撤销台账，对象保留
+    expect(await processStorageCleanup(env)).toBe(1);
+    expect(await stored([key])).toBe(1);
+    expect(await jobsFor([key])).toBe(0);
   });
 
   it('判定后引用被并发删除：撤销台账时复核引用，留给下一轮删除对象', async () => {
@@ -237,12 +310,16 @@ describe('台账清理按批判定引用', () => {
     expect(await jobsFor([orphan, referenced])).toBe(0);
   });
 
-  it('引用判定的每个子查询都走对应的 r2_key 索引', async () => {
-    const plan = await env.db.prepare(`EXPLAIN QUERY PLAN ${CLEANUP_JOBS_SQL}`).bind(Date.now(), 100).all<{ detail: string }>();
-    const detail = plan.results.map((row) => row.detail).join(' | ');
-    for (const index of ['sqlite_autoindex_delivery_object_leases_1', 'idx_attachments_r2_key', 'idx_messages_body_r2', 'idx_messages_raw_r2', 'idx_external_links_r2', 'idx_draft_r2_key']) {
-      expect(detail).toContain(index);
+  it('引用判定的每个子查询都走对应的 r2_key 索引（领取与删除前复查）', async () => {
+    for (const [query, params] of [[CLEANUP_JOBS_SQL, [Date.now(), 100]], [DELETABLE_SQL, ['["a","b"]', Date.now()]]] as const) {
+      const plan = await env.db.prepare(`EXPLAIN QUERY PLAN ${query}`).bind(...params).all<{ detail: string }>();
+      const detail = plan.results.map((row) => row.detail).join(' | ');
+      for (const index of ['sqlite_autoindex_delivery_object_leases_1', 'idx_attachments_r2_key', 'idx_messages_body_r2', 'idx_messages_raw_r2', 'idx_external_links_r2', 'idx_draft_r2_key']) {
+        expect(detail).toContain(index);
+      }
+      expect(detail).not.toMatch(/SCAN (attachments|messages|external_attachment_links|delivery_object_leases|draft_attachments)\b(?! USING)/);
+      // 按登记先后取：沿 rowid 扫，不额外排序
+      expect(detail).not.toMatch(/USE TEMP B-TREE/);
     }
-    expect(detail).not.toMatch(/SCAN (attachments|messages|external_attachment_links|delivery_object_leases|draft_attachments)\b(?! USING)/);
   });
 });

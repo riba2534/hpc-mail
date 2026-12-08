@@ -36,7 +36,7 @@ interface FakeZone {
 }
 
 /** 有状态的假 Cloudflare API：只实现托管域名用到的接口，并记录每次调用 */
-function fakeCloudflare(opts: { dnssec?: string[]; existing?: string[]; createError?: number; deletedZone?: '403/9109' | '400/1001' } = {}) {
+function fakeCloudflare(opts: { dnssec?: string[]; existing?: string[]; createError?: number; createStatus?: number; deletedZone?: '403/9109' | '400/1001' } = {}) {
   const zones = new Map<string, FakeZone>();
   const calls: string[] = [];
   let seq = 0;
@@ -54,11 +54,13 @@ function fakeCloudflare(opts: { dnssec?: string[]; existing?: string[]; createEr
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
     const method = (init?.method ?? 'GET').toUpperCase();
-    // 他人添加前的公开委派预检：RDAP 默认查不到，DoH 的 NS 默认为空（委派已知且不指向本站）
+    // 他人添加前的公开委派预检：RDAP 默认查不到，DoH 的 NS 默认指向注册商（委派已知且不指向本站；空应答算无法确定）
     if (url.hostname === 'rdap.org') return json({ errorCode: 404 }, 404);
     if (url.hostname === 'cloudflare-dns.com') {
       const name = url.searchParams.get('name') ?? '';
-      const answer = url.searchParams.get('type') === 'DS' && opts.dnssec?.includes(name) ? [{ name, type: 43, data: '2371 13 2 ABC' }] : [];
+      const type = url.searchParams.get('type');
+      if (type === 'NS') return json({ Status: 0, Answer: [{ name, type: 2, data: 'ns1.registrar.example.' }] });
+      const answer = type === 'DS' && opts.dnssec?.includes(name) ? [{ name, type: 43, data: '2371 13 2 ABC' }] : [];
       return json({ Status: 0, Answer: answer });
     }
     expect(url.origin).toBe('https://api.cloudflare.com');
@@ -74,7 +76,7 @@ function fakeCloudflare(opts: { dnssec?: string[]; existing?: string[]; createEr
       return ok(list.map(zoneView), { result_info: { total_count: list.length } });
     }
     if (path === '/zones' && method === 'POST') {
-      if (opts.createError) return fail(400, opts.createError, 'zone rejected');
+      if (opts.createError) return fail(opts.createStatus ?? 400, opts.createError, 'zone rejected');
       const name = String(body.name);
       if ([...zones.values()].some((zone) => zone.name === name)) return fail(400, 1061, 'already exists');
       const zone: FakeZone = { id: `zone-${++seq}`, name, status: 'pending', routing: { enabled: false, status: 'unconfigured' }, catchAll: null, sending: null };
@@ -311,6 +313,23 @@ describe('添加托管域名', () => {
     expect(enabled.data.hostedDomainsEnabled).toBe(true);
   });
 
+  it('建 zone 遇到 Cloudflare 限流（429）：明确没有执行，立即释放占位并返回 429；1105 保留专门提示', async () => {
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const domain = f.domain('busy');
+    const cf = fakeCloudflare({ createError: 971, createStatus: 429 });
+    expect(await errorOf(await call('POST', '/hosted-domains', owner.jwt, { domain }), 429))
+      .toMatchObject({ code: 'rate_limited', message: 'Cloudflare 接口繁忙，请稍后再试' });
+    expect(cf.calls).toContain('POST /zones');
+    // 不留 10 分钟的空占位：「我的域名」里没有这条，可以立即重试
+    expect(await db.select().from(hostedDomains).where(eq(hostedDomains.domain, domain)).get()).toBeUndefined();
+
+    fakeCloudflare({ createError: 1105, createStatus: 429 });
+    expect(await errorOf(await call('POST', '/hosted-domains', owner.jwt, { domain }), 429))
+      .toMatchObject({ code: 'rate_limited', message: 'Cloudflare 提示该域名尝试次数过多，请 3 小时后再试' });
+    expect(await db.select().from(hostedDomains).where(eq(hostedDomains.domain, domain)).get()).toBeUndefined();
+  });
+
   it('普通用户受同时等待生效数与总数限制，管理员不受个人上限', async () => {
     fakeCloudflare();
     const f = await fixture({ maxPerUser: 2, maxPendingPerUser: 1 });
@@ -331,7 +350,8 @@ describe('添加托管域名', () => {
     const f = await fixture({ pendingDays: 3 });
     const owner = await f.actor('owner');
     const created = await data<HostedDomain>(await call('POST', '/hosted-domains', owner.jwt, { domain: f.domain() }), 201);
-    await db.update(hostedDomains).set({ createdAt: new Date(Date.now() - 4 * 86_400_000), checkedAt: null }).where(eq(hostedDomains.id, created.id));
+    const longAgo = new Date(Date.now() - 4 * 86_400_000);
+    await db.update(hostedDomains).set({ createdAt: longAgo, pendingSince: longAgo, checkedAt: null }).where(eq(hostedDomains.id, created.id));
     expect(await syncDueHostedDomains(runtime)).toBe(1);
     expect(await db.select().from(hostedDomains).where(eq(hostedDomains.id, created.id)).get()).toBeUndefined();
     expect(cf.zoneByName(f.domain())).toBeUndefined();

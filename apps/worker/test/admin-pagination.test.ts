@@ -244,7 +244,7 @@ describe('GET /api/admin/hosted-domains 的可选分页', () => {
     expect((await call('/api/admin/hosted-domains?limit=10', alice.jwt)).status).toBe(403);
   });
 
-  it('服务层：没有分页请求时仍是 1000 条上限的数组', async () => {
+  it('服务层：没有分页请求时返回全部的数组（托管域名不再截断到 1000 条）', async () => {
     const viewer = { id: admin.id, username: admin.username, role: 'admin' as const };
     expect(ids(await listAllHostedDomains(env, viewer, {}) as HostedDomain[])).toEqual(hostedIds);
     expect(await listMailboxes(env, { all: true })).toEqual(await data<Mailbox[]>('/api/mailboxes?all=1', admin.jwt));
@@ -363,7 +363,7 @@ describe('OpenAPI 写明可选分页', () => {
     for (const [label, operation] of operations.slice(0, 2)) {
       expect((operation.parameters as { name: string }[]).map((param) => param.name), label).toEqual(['all', 'q', 'domain', 'cursor', 'limit']);
     }
-    expect(api.paths['/admin/hosted-domains']!.get!.description).toContain('capped at 1000');
+    expect(api.paths['/admin/hosted-domains']!.get!.description).toContain('every matching domain (no site-defined cap)');
     expect(api.paths['/admin/mailbox-shares']!.get!.description).toContain('limit counts mailboxes');
   });
 });

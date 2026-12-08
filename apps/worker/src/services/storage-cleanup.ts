@@ -3,46 +3,73 @@ import type { Env, ExecCtx } from '../types.js';
 
 /** R2 批量删除单次最多 1000 个 key */
 const R2_DELETE_BATCH = 1000;
+/** R2 删除失败后至少隔这么久再领取：反复失败的对象不占之后每一轮的名额 */
+export const CLEANUP_RETRY_AFTER_MS = 30 * 60_000;
 
 /**
  * 对象仍被引用：附件行、正文溢出、原始 .eml、90 天外链、尚未发送的上传附件（发信直接引用草稿对象）或服务端草稿的正文。
- * 每个子查询各走自己的 r2_key 索引。
+ * 每个子查询各走自己的 r2_key 索引。收件链路登记本次尝试写入的对象时用同一口径跳过仍被引用的。
  */
-const referencedSql = (key: string) => `(EXISTS (SELECT 1 FROM attachments WHERE attachments.r2_key = ${key})
+export const referencedSql = (key: string) => `(EXISTS (SELECT 1 FROM attachments WHERE attachments.r2_key = ${key})
   OR EXISTS (SELECT 1 FROM messages WHERE messages.body_r2_key = ${key})
   OR EXISTS (SELECT 1 FROM messages WHERE messages.raw_r2_key = ${key})
   OR EXISTS (SELECT 1 FROM external_attachment_links WHERE external_attachment_links.r2_key = ${key})
   OR EXISTS (SELECT 1 FROM draft_attachments WHERE draft_attachments.r2_key = ${key})
   OR EXISTS (SELECT 1 FROM drafts WHERE drafts.body_r2_key = ${key}))`;
 
-/** 一条查询取出台账及每个对象的租约/引用状态，替代逐对象的多次往返（导出供 EXPLAIN 回归） */
+/** 对象在有效的投递或搬迁租约里（now 为当前时间的占位符） */
+const leasedSql = (key: string, now: string) => `EXISTS (SELECT 1 FROM delivery_object_leases
+  WHERE delivery_object_leases.r2_key = ${key} AND delivery_object_leases.expires_at > ${now})`;
+
+/**
+ * 领取一批台账及各对象的引用状态（导出供 EXPLAIN 回归）。?1 当前时间、?2 批量。
+ * 有效租约中的对象与退避期内的失败项在 SQL 里先排除，再按登记先后（rowid）取，排在后面的可处理对象不会被它们挡住。
+ * created_at 兼作「最早可处理时间」：登记时就是当时，R2 删除失败后推迟 CLEANUP_RETRY_AFTER_MS。
+ */
 export const CLEANUP_JOBS_SQL = `SELECT storage_cleanup_jobs.r2_key AS r2_key,
-    EXISTS (SELECT 1 FROM delivery_object_leases WHERE delivery_object_leases.r2_key = storage_cleanup_jobs.r2_key
-      AND delivery_object_leases.expires_at > ?) AS leased,
     ${referencedSql('storage_cleanup_jobs.r2_key')} AS referenced
-  FROM storage_cleanup_jobs LIMIT ?`;
+  FROM storage_cleanup_jobs
+  WHERE storage_cleanup_jobs.created_at <= ?1 AND NOT ${leasedSql('storage_cleanup_jobs.r2_key', '?1')}
+  ORDER BY storage_cleanup_jobs.rowid LIMIT ?2`;
 
-interface CleanupJobRow { r2_key: string; leased: number; referenced: number }
+/** R2 删除前的复查：这一批里此刻仍没有租约、也没有引用的对象（?1 key 的 JSON 数组，?2 当前时间；导出供 EXPLAIN 回归） */
+export const DELETABLE_SQL = `SELECT json_each.value AS r2_key FROM json_each(?1)
+  WHERE NOT ${leasedSql('json_each.value', '?2')} AND NOT ${referencedSql('json_each.value')}`;
 
-/** Retained delivery links and other live messages always keep their shared objects. */
-export async function processStorageCleanup(env: Env, limit = 100): Promise<number> {
+interface CleanupJobRow { r2_key: string; referenced: number }
+
+/**
+ * 处理一批清理台账：没被引用的对象删 R2 后撤销台账，仍被引用的只撤销台账，租约中的留到租约结束后再判断。
+ * 每批 R2 删除前复查引用与租约，领取之后才出现引用的对象这一轮不删。复查与删除之间仍有窗口，
+ * 所以写入方从不复用登记过清理的对象名（见 storage.ts 的 attemptSuffix），这才是不误删的保证。
+ * now 可注入（测试退避）。
+ */
+export async function processStorageCleanup(env: Env, limit = 100, now = Date.now()): Promise<number> {
   let jobs: CleanupJobRow[];
-  try { jobs = (await env.db.prepare(CLEANUP_JOBS_SQL).bind(Date.now(), limit).all<CleanupJobRow>()).results; }
+  try { jobs = (await env.db.prepare(CLEANUP_JOBS_SQL).bind(now, limit).all<CleanupJobRow>()).results; }
   catch (error) { console.error('R2 cleanup query deferred:', error); return 0; }
-  // 投递中的租约未释放前保留台账，等租约结束后再判断。
-  const open = jobs.filter((job) => !job.leased);
-  const orphaned = open.filter((job) => !job.referenced).map((job) => job.r2_key);
-  const retained = open.filter((job) => job.referenced).map((job) => job.r2_key);
+  const orphaned = jobs.filter((job) => !job.referenced).map((job) => job.r2_key);
+  const retained = jobs.filter((job) => job.referenced).map((job) => job.r2_key);
 
   const deleted: string[] = [];
   const failed: string[] = [];
   for (const keys of chunk(orphaned, R2_DELETE_BATCH)) {
+    let deletable: string[];
     try {
-      await env.r2.delete(keys);
-      deleted.push(...keys);
+      deletable = (await env.db.prepare(DELETABLE_SQL).bind(JSON.stringify(keys), now).all<{ r2_key: string }>())
+        .results.map((row) => row.r2_key);
+    } catch (error) {
+      // 复查失败：这一批不删，台账原样留给下一轮
+      console.error('R2 cleanup recheck deferred:', error);
+      continue;
+    }
+    if (!deletable.length) continue;
+    try {
+      await env.r2.delete(deletable);
+      deleted.push(...deletable);
     } catch (error) {
       console.error('R2 cleanup deferred:', error);
-      failed.push(...keys);
+      failed.push(...deletable);
     }
   }
   const inList = (keys: string[]) => keys.map(() => '?').join(', ');
@@ -50,9 +77,9 @@ export async function processStorageCleanup(env: Env, limit = 100): Promise<numb
   const statements: D1PreparedStatement[] = [
     // R2 已删除：撤销台账。
     ...chunk(deleted).map((keys) => env.db.prepare(`DELETE FROM storage_cleanup_jobs WHERE r2_key IN (${inList(keys)})`).bind(...keys)),
-    // R2 删除失败：保留台账等待重试。
-    ...chunk(failed).map((keys) => env.db.prepare(`UPDATE storage_cleanup_jobs SET last_error = 'R2 cleanup failed; retry scheduled'
-      WHERE r2_key IN (${inList(keys)})`).bind(...keys)),
+    // R2 删除失败：保留台账，推迟到退避期之后再领取。
+    ...chunk(failed).map((keys) => env.db.prepare(`UPDATE storage_cleanup_jobs SET last_error = 'R2 cleanup failed; retry scheduled',
+      created_at = ? WHERE r2_key IN (${inList(keys)})`).bind(now + CLEANUP_RETRY_AFTER_MS, ...keys)),
     // 仍被引用的对象不删，只撤销台账；写入时复核引用仍在，引用若刚被删除则留给下一轮删除对象。
     ...retainedChunks.map((keys) => env.db.prepare(`DELETE FROM storage_cleanup_jobs WHERE r2_key IN (${inList(keys)})
       AND ${referencedSql('storage_cleanup_jobs.r2_key')}`).bind(...keys)),

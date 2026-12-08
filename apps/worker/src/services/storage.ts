@@ -6,13 +6,23 @@ export function bodyKey(seed?: string): string {
   return `body/${seed ?? crypto.randomUUID()}.json`;
 }
 
+/**
+ * 一次写入尝试的随机后缀（16 位十六进制）。失败、被拒或被替换的对象会登记清理台账，而 R2 删除与 D1 不在
+ * 同一事务里，清理判定之后才写回同名对象的话仍会被删掉；所以重试一律换新对象名，登记过清理的名字不再写入。
+ */
+export function attemptSuffix(): string {
+  return crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+}
+
+/** attempt：收件链路每次尝试的后缀（见 attemptSuffix），发信不带 */
 export function attachmentKey(
   messageId: number,
   seq: number,
   hash16: string,
   ext: string,
+  attempt?: string,
 ): string {
-  return `att/${messageId}/${seq}_${hash16}${ext}`;
+  return `att/${messageId}/${seq}_${hash16}${attempt ? `_${attempt}` : ''}${ext}`;
 }
 
 export async function sha256Hex16(buffer: ArrayBuffer | Uint8Array): Promise<string> {

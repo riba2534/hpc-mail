@@ -3,7 +3,7 @@ import {
   MAX_ATTACHMENT_TOTAL_BYTES,
 } from '@hpc-mail/shared';
 import PostalMime, { type Address } from 'postal-mime';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { createDb } from '../db/client.js';
 import { attachments as attachmentsTable, messages } from '../db/schema.js';
 import { inboundAuth, type AuthSource } from '../lib/auth-results.js';
@@ -30,7 +30,8 @@ import { forwardReceivedMail } from './forwarding.js';
 import { HOSTED_AUTO_CLAIM_SQL, HOSTED_STATUS_SQL, NOTIFY_OWNER_IDS_SQL, hostedRejectReason } from './mailbox.js';
 import { enqueueMailNotifications } from './notification-jobs.js';
 import { consumeCanaryMail } from './ops-probe.js';
-import { attachmentKey, getExt, putObject, sha256Hex16 } from './storage.js';
+import { attachmentKey, attemptSuffix, bodyKey, getExt, putObject, sha256Hex16 } from './storage.js';
+import { referencedSql } from './storage-cleanup.js';
 
 /** 未认领 catch-all 转发必须按稳定主体限额，不能让随机 local-part 刷新额度。 */
 const DAILY_AI_EXTRACT_LIMIT = 500;
@@ -39,8 +40,6 @@ const encoder = new TextEncoder();
 
 /** 附件并行写 R2 的并发上限 */
 const ATTACHMENT_UPLOAD_CONCURRENCY = 4;
-/** 附件元数据每行 7 个绑定参数，单条 INSERT 不超过 D1 的 100 参数上限 */
-const ATTACHMENT_INSERT_BATCH = 12;
 
 /**
  * 不可信 MIME 的解析上限（postal-mime 缺省分别是 256 层、10000 段、10 层）。超过嵌套或分段上限时
@@ -87,6 +86,8 @@ interface DuplicateRow {
 interface InboundLookup {
   /** 托管域名未生效或已停用时的拒收原因 */
   rejected: string | null;
+  /** 收件域名是托管域名时，读到的那条记录的 id（落库时原子复核它仍在、未进入删除） */
+  hostedId: number | null;
   duplicate: DuplicateRow | undefined;
   ownerIds: number[];
   ownerRows: NotifyOwnerRawRow[];
@@ -115,8 +116,10 @@ async function lookupInbound(env: Env, ingestKey: string, address: string, domai
     id: number; status: string; error_detail: string; raw_r2_key: string | null; body_r2_key: string | null;
     deleted_at: number | null; notify_owner_ids: string | null;
   } | undefined;
+  const hostedRow = hosted?.results[0] as { id: number } | undefined;
   return {
     rejected: hostedRejectReason(hosted),
+    hostedId: hostedRow ? Number(hostedRow.id) : null,
     duplicate: row && {
       id: Number(row.id), status: row.status, errorDetail: row.error_detail ?? '',
       rawR2Key: row.raw_r2_key, bodyR2Key: row.body_r2_key, deletedAt: row.deleted_at,
@@ -181,11 +184,59 @@ export async function handleInbound(
   }
 }
 
-/** 已上传的对象在邮件行已被永久删除时登记清理（同一事务里判断，邮件仍在时不登记） */
-function cleanupIfPurgedStatement(env: Env, messageId: number, keys: (string | null)[]): D1PreparedStatement {
+/**
+ * 本次尝试写入的对象里没被引用的登记清理（引用口径同 storage-cleanup）：落库被拒或失败、并发重复投递、
+ * 附件上传期间邮件被永久删除。对象名带本次尝试的后缀，之后的投递与修复不会再写同名对象，登记后不会误删它们。
+ */
+function releaseStatement(env: Env, keys: (string | null)[]): D1PreparedStatement {
   return env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key)
-    SELECT value FROM json_each(?1) WHERE NOT EXISTS (SELECT 1 FROM messages WHERE id = ?2)`)
-    .bind(JSON.stringify(keys.filter(Boolean)), messageId);
+    SELECT json_each.value FROM json_each(?1) WHERE NOT ${referencedSql('json_each.value')}`)
+    .bind(JSON.stringify(keys.filter(Boolean)));
+}
+
+/** 失败路径的登记：尽力而为，D1 同样出错时只记日志（对象留在 R2），调用方照常抛出原错误 */
+async function releaseAttempt(env: Env, keys: (string | null)[]): Promise<void> {
+  try { await releaseStatement(env, keys).run(); }
+  catch (error) { console.error('入站对象登记清理失败:', error); }
+}
+
+/**
+ * 修复改写原文与正文指针之前，行上现有的对象（此前某次尝试写入的）登记清理；与改写同一事务，
+ * 登记的是改写那一刻行上的对象名。清理时仍按引用复核。
+ */
+function replacedObjectsStatement(env: Env, messageId: number): D1PreparedStatement {
+  return env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key)
+    SELECT key FROM (SELECT raw_r2_key AS key FROM messages WHERE id = ?1 UNION ALL SELECT body_r2_key FROM messages WHERE id = ?1)
+    WHERE key IS NOT NULL`).bind(messageId);
+}
+
+/**
+ * 修复投递可以完成的行：pending，或刚被自愈放弃、标成说明含「保存失败」的 degraded。
+ * finalState 的说明不含这几个字，已经完整的行不会被再完成一次。
+ */
+const REPAIRABLE_SQL = `(status = 'pending' OR (status = 'degraded' AND instr(error_detail, '保存失败') > 0))`;
+
+type AttachmentRow = Omit<typeof attachmentsTable.$inferInsert, 'id' | 'messageId'>;
+
+/**
+ * 附件行一条语句写入（json_each 只占一个绑定参数），只在邮件仍在、还没有任何附件行时写入；
+ * repairableOnly 时还要求行仍可由本次完成，与状态切换同进同退。
+ * 对象名带尝试后缀，不能再靠 (message_id, r2_key) 唯一索引去重：并发的另一次投递先完成时附件行已在，
+ * 本次的对象没被引用，同一事务登记清理；上传期间邮件被永久删除时也不留孤儿附件行。
+ */
+function insertAttachmentsStatement(env: Env, messageId: number, rows: AttachmentRow[], repairableOnly: boolean): D1PreparedStatement {
+  return env.db.prepare(`INSERT INTO attachments (message_id, r2_key, filename, mime_type, size, content_id, disposition)
+    SELECT ?1, json_extract(value, '$.r2Key'), json_extract(value, '$.filename'), json_extract(value, '$.mimeType'),
+      json_extract(value, '$.size'), json_extract(value, '$.contentId'), json_extract(value, '$.disposition')
+    FROM json_each(?2)
+    WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?1${repairableOnly ? ` AND ${REPAIRABLE_SQL}` : ''})
+      AND NOT EXISTS (SELECT 1 FROM attachments WHERE message_id = ?1)`)
+    .bind(messageId, JSON.stringify(rows));
+}
+
+/** 显示名里的 CR/LF 等控制字符换成空格：入库后会被回复、转发拿去当邮件头的显示名 */
+function cleanDisplayName(value: string): string {
+  return value.replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, ' ').trim().slice(0, 512);
 }
 
 /**
@@ -233,7 +284,7 @@ async function receiveInbound(
   const toAddress = normalizeEmail(message.to);
   const domain = getEmailDomain(toAddress);
   const fromAddress = normalizeEmail(email.from?.address);
-  const fromName = (email.from?.name || getNameFromEmail(fromAddress)).trim().slice(0, 512);
+  const fromName = cleanDisplayName(email.from?.name || getNameFromEmail(fromAddress));
   // 只采信 Cloudflare 加在最上方的 Authentication-Results，纯字符串解析，不增加往返
   const { auth, source: authSource } = inboundAuth(email.headers ?? [], fromAddress);
   trace.auth = authSource;
@@ -326,13 +377,24 @@ async function receiveInbound(
   // 接受 SMTP 投递前必须保存原文与完整正文；存储故障由 SMTP 重投恢复，不能接受丢失正文。
   // 两次写入并行；rawBytes 只作为实参直接传给 put，不被任何闭包捕获——否则会随 waitUntil
   // 后处理一直持有整封原始 .eml。
+  // 对象名 = ingestKey + 本次尝试的后缀：没能被引用的对象登记清理后，重投与修复写的是新对象，清理不会删到它们。
   trace.stage = 'store';
   const storeStarted = Date.now();
-  const rawR2Key = `raw/${ingestKey}.eml`;
-  const [, { bodyText, bodyHtml, bodyR2Key }] = await Promise.all([
-    env.r2.put(rawR2Key, rawBytes, { httpMetadata: { contentType: 'message/rfc822' } }),
-    storeMailBody(env, text, html, ingestKey, body),
-  ]);
+  const attempt = attemptSuffix();
+  const rawR2Key = `raw/${ingestKey}.${attempt}.eml`;
+  const bodySeed = `${ingestKey}.${attempt}`;
+  let stored: Awaited<ReturnType<typeof storeMailBody>>;
+  try {
+    [, stored] = await Promise.all([
+      env.r2.put(rawR2Key, rawBytes, { httpMetadata: { contentType: 'message/rfc822' } }),
+      storeMailBody(env, text, html, bodySeed, body),
+    ]);
+  } catch (error) {
+    // 两次写入可能已成功一个
+    await releaseAttempt(env, [rawR2Key, bodyKey(bodySeed)]);
+    throw error;
+  }
+  const { bodyText, bodyHtml, bodyR2Key } = stored;
   trace.ms.store = Date.now() - storeStarted;
   Object.assign(trace, { rawR2: true, bodyR2: bodyR2Key !== null });
 
@@ -347,17 +409,23 @@ async function receiveInbound(
   // 有附件时仍先写 pending，附件保存成功后再原子转为完整状态。
   const completeOnInsert = !duplicate && parsedAttachments.length === 0;
 
-  // 消息落库：失败向上抛出触发 SMTP 重试。
-  // 补投修复先单独提交字段回写（上传附件之前），附件失败时刚写入的原文/正文也已被这一行引用。
+  // 消息落库：失败向上抛出触发 SMTP 重试，本次写入的原文与正文先登记清理。
+  // 补投修复先单独提交字段回写（上传附件之前），附件失败时刚写入的原文/正文也已被这一行引用；
+  // 被替换下来的旧对象同一事务登记清理。
   trace.stage = 'db';
   const dbStarted = Date.now();
   let inserted: { id: number } | undefined;
   if (duplicate) {
-    await db.update(messages).set({ bodyText, bodyHtml, bodyR2Key, rawR2Key, replyTo, notifyOwnerIds: ownerIds })
-      .where(eq(messages.id, duplicate.id));
+    try {
+      await env.db.batch([replacedObjectsStatement(env, duplicate.id), d1Statement(env, db.update(messages)
+        .set({ bodyText, bodyHtml, bodyR2Key, rawR2Key, replyTo, notifyOwnerIds: ownerIds }).where(eq(messages.id, duplicate.id)))]);
+    } catch (error) {
+      await releaseAttempt(env, [rawR2Key, bodyR2Key]);
+      throw error;
+    }
     inserted = { id: duplicate.id };
   } else try {
-    inserted = await db.insert(messages).values({
+    const insert = d1Statement(env, db.insert(messages).values({
       direction: 'inbound',
       address: toAddress,
       domain,
@@ -384,16 +452,33 @@ async function receiveInbound(
       isRead: false,
       size,
       createdAt: new Date(),
-    }).returning({ id: messages.id }).get();
+    }).returning({ id: messages.id }));
+    // 托管域名：插入与复核同一事务，前置读取的那条域名记录已不在或进入删除时撤回这一行、拒收，
+    // 本次写入的原文与正文一并登记清理。否则删除流程可能已清空该域并删掉记录，晚到的这封信成了没人回收的孤儿
+    const results = await env.db.batch(lookup.hostedId === null ? [insert] : [
+      insert,
+      env.db.prepare(`DELETE FROM messages WHERE ingest_key = ?1 AND NOT EXISTS (SELECT 1 FROM hosted_domains
+        WHERE id = ?2 AND domain = ?3 AND status <> 'deleting') RETURNING id`).bind(ingestKey, lookup.hostedId, domain),
+      releaseStatement(env, [rawR2Key, bodyR2Key]),
+    ]);
+    if (results[1]?.results.length) {
+      message.setReject('收件域名已停用');
+      return 'rejected';
+    }
+    const row = results[0]?.results[0] as { id: number } | undefined;
+    inserted = row && { id: Number(row.id) };
   } catch (error) {
-    // 并发重复投递：另一请求已成功落库，确定性 R2 key 属于那条记录，不能删除。
+    // 并发重复投递：另一请求已成功落库。本次的对象名只属于本次尝试，没被引用的登记清理。
     const raced = await db
       .select(duplicateColumns)
       .from(messages)
       .where(eq(messages.ingestKey, ingestKey))
       .get();
-    if (raced && (raced.status === 'received' || raced.status === 'degraded')) return 'duplicate';
-    if (!raced) throw error;
+    if (!raced || raced.status === 'received' || raced.status === 'degraded') {
+      await releaseAttempt(env, [rawR2Key, bodyR2Key]);
+      if (!raced) throw error;
+      return 'duplicate';
+    }
     duplicate = raced;
     inserted = { id: raced.id };
   }
@@ -404,10 +489,11 @@ async function receiveInbound(
 
   // 附件上传 + 落库：失败保留 pending，下次原始邮件重投修复同一条记录。
   // R2 并行写（并发 4）；附件元数据与「pending → 完整」状态切换同一个 D1 事务往返。
-  // 上传期间邮件可能已被永久删除：同一事务里删掉刚插入的孤儿附件行，并把这次写入的对象登记清理。
+  // 本次写入的对象里没被引用的（上传期间邮件被永久删除、并发的另一次投递先完成）同一事务登记清理。
+  // 修复中的行可能刚被自愈放弃、标成说明含「保存失败」的 degraded，这样的行照样原子完成（REPAIRABLE_SQL）
   const pendingRecovery = !duplicate || duplicate.status === 'pending';
   const markComplete = () => d1Statement(env, db.update(messages).set(finalState).where(pendingRecovery
-    ? and(eq(messages.id, messageId), eq(messages.status, 'pending'))
+    ? and(eq(messages.id, messageId), sql.raw(REPAIRABLE_SQL))
     : eq(messages.id, messageId)).returning({ id: messages.id }));
   let completed: boolean;
   if (completeOnInsert && !duplicate) {
@@ -415,40 +501,38 @@ async function receiveInbound(
   } else if (parsedAttachments.length) {
     trace.stage = 'attachments';
     const attachmentsStarted = Date.now();
+    const rows: AttachmentRow[] = parsedAttachments.map((att, index) => ({
+      r2Key: attachmentKey(messageId, att.seq, attachmentHashes[index]!, getExt(att.filename), attempt),
+      filename: att.filename,
+      mimeType: att.mimeType,
+      size: att.size,
+      contentId: att.contentId,
+      disposition: att.disposition,
+    }));
+    const attemptKeys = [rawR2Key, bodyR2Key, ...rows.map((row) => row.r2Key)];
     try {
-      const rows: typeof attachmentsTable.$inferInsert[] = parsedAttachments.map((att, index) => ({
-        messageId,
-        r2Key: attachmentKey(messageId, att.seq, attachmentHashes[index]!, getExt(att.filename)),
-        filename: att.filename,
-        mimeType: att.mimeType,
-        size: att.size,
-        contentId: att.contentId,
-        disposition: att.disposition,
-      }));
       await runLimited(rows.map((row, index) => ({ row, att: parsedAttachments[index]! })), ATTACHMENT_UPLOAD_CONCURRENCY,
         ({ row, att }) => putObject(env, row.r2Key, att.content, att.mimeType));
-      // 补偿重投不重复增加附件行：(message_id, r2_key) 唯一索引去重，每个已保存对象有稳定 key。
-      const inserts: D1PreparedStatement[] = [];
-      for (let start = 0; start < rows.length; start += ATTACHMENT_INSERT_BATCH) {
-        inserts.push(d1Statement(env, db.insert(attachmentsTable).values(rows.slice(start, start + ATTACHMENT_INSERT_BATCH)).onConflictDoNothing()));
-      }
-      // batch 是事务：任一附件行写入失败，状态切换一并回滚，邮件保持 pending
-      const [marked] = await env.db.batch([markComplete(), ...inserts,
-        env.db.prepare('DELETE FROM attachments WHERE message_id = ?1 AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?1)')
-          .bind(messageId),
-        cleanupIfPurgedStatement(env, messageId, [rawR2Key, bodyR2Key, ...rows.map((row) => row.r2Key)])]);
+      // batch 是事务：附件行写入失败时状态切换一并回滚，邮件保持 pending
+      const [, marked] = await env.db.batch([insertAttachmentsStatement(env, messageId, rows, pendingRecovery), markComplete(),
+        releaseStatement(env, attemptKeys)]);
       completed = (marked?.results.length ?? 0) > 0;
     } catch (e) {
       console.error('附件入库失败:', e);
+      // 只改仍是 pending 的行：并发的另一次投递或自愈可能已把它转为完整状态，不能退回 pending。
+      // 本次已上传的附件没被引用，同一事务登记清理
       try {
-        await db.update(messages).set({ status: 'pending', errorDetail: '附件保存失败，等待投递重试恢复' })
-          .where(eq(messages.id, messageId));
+        await env.db.batch([
+          d1Statement(env, db.update(messages).set({ status: 'pending', errorDetail: '附件保存失败，等待投递重试恢复' })
+            .where(and(eq(messages.id, messageId), eq(messages.status, 'pending')))),
+          releaseStatement(env, attemptKeys),
+        ]);
       } catch (updateError) { console.error('附件降级状态保存失败:', updateError); }
       throw e;
     }
     trace.ms.attachments = Date.now() - attachmentsStarted;
   } else {
-    const [marked] = await env.db.batch([markComplete(), cleanupIfPurgedStatement(env, messageId, [rawR2Key, bodyR2Key])]);
+    const [marked] = await env.db.batch([markComplete(), releaseStatement(env, [rawR2Key, bodyR2Key])]);
     completed = (marked?.results.length ?? 0) > 0;
   }
   // 并发修复只有将 pending 原子转为完整状态的一方执行转发与通知。
