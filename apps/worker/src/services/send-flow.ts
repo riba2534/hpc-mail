@@ -132,12 +132,15 @@ export async function deliverSend(
     }
   } catch (error) {
     // 投递开始后 sendMail 不再抛错（全部失败也返回结果）；这里是投递前的异常，幂等记录按错误类型删除或标 failed，租约随之释放。
-    // 同 Key 重试会重新拉取 URL 附件
-    await Promise.all([
+    // 同 Key 重试会重新拉取 URL 附件。收尾自身出错只记日志，抛给调用方的始终是原始错误（未标 failed 的占位由 cron 超时回收）
+    const cleanup = await Promise.allSettled([
       failIdempotentSend(se.env, idem.handle, error),
       releaseDeliveryLeases(se.env, leaseToken),
       releaseUrlAttachments(se.env, sender.userId, fetched),
     ]);
+    for (const result of cleanup) {
+      if (result.status === 'rejected') console.error('发送失败后的收尾失败（原始错误照常返回）:', result.reason);
+    }
     throw error;
   }
   // Webhook v2 的 mail.sent / mail.failed：放进 waitUntil，按发件行最终状态发，去重键保证同一封只发一次

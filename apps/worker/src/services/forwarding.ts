@@ -6,6 +6,7 @@ import { and, inArray, sql } from 'drizzle-orm';
 import { createDb } from '../db/client.js';
 import { notificationJobs } from '../db/schema.js';
 import { deriveSubkey, hmacSha256Base64 } from '../lib/crypto.js';
+import { d1Statement } from '../lib/d1.js';
 import { getEmailDomain, normalizeEmail } from '../lib/email-address.js';
 import { bytesToBase64, encodeBodyBase64, foldBase64, foldMimeHeaders, formatAddressHeader, sanitizeFilename, sanitizeMimeType } from '../lib/mime.js';
 import { isDefiniteSendRejection } from '../lib/send-rejection.js';
@@ -239,7 +240,10 @@ interface TargetForward {
   notice: boolean;
 }
 
-/** 在提交 SMTP 前原子占用整组。在进程中断后，现有通知巡检会把陈旧的 processing 标为 unknown。 */
+/**
+ * 在提交 SMTP 前原子占用整组。认领时 forward_mode 留空，真正交给 send_email 之前才写 relay（markHandover）：
+ * 进程中断后通知巡检据此区分——仍为空的一定没发出，标 failed；relay 的可能已发出，标 unknown，都不自动重发。
+ */
 async function claimForward(env: Env, mail: ForwardMail, target: string, policy: TargetForward) {
   // D1 会把数值绑定格式化为 1.0，字符串前缀与去重和回执使用同一口径。
   const keyPrefix = `mail:${mail.messageId}:`;
@@ -269,13 +273,24 @@ async function claimForward(env: Env, mail: ForwardMail, target: string, policy:
       message_id, user_id, channel, target, payload, status, attempts, max_attempts,
       next_attempt_at, created_at, updated_at, last_attempt_at, forward_mode, dedupe_key
     )
-    SELECT ?3, id, 'forward', ?4, '{}', 'processing', 1, 1, ?2, ?2, ?2, ?2, 'relay',
+    SELECT ?3, id, 'forward', ?4, '{}', 'processing', 1, 1, ?2, ?2, ?2, ?2, '',
       ?8 || id || ':forward:' || ?4 FROM eligible
     WHERE ?7 = 1 OR NOT EXISTS (SELECT 1 FROM eligible WHERE mode = 'notice')
     ON CONFLICT(dedupe_key) DO NOTHING RETURNING id, user_id`)
     .bind(mail.toAddress, now, mail.messageId, target, JSON.stringify(policy.userIds),
       JSON.stringify(mail.ownerIds.map(keyOf)), Number(policy.notice), keyPrefix).all<{ id: number; user_id: number }>();
   return result.results;
+}
+
+/**
+ * 交给 send_email 之前把本组任务标为 relay（同时续租）。必须全部标上才发送：写入失败或任务已被巡检判为超时，
+ * 都按「未交出」处理，库里 forward_mode 为空的任务一定没有发出。
+ */
+async function markHandover(env: Env, jobIds: number[]): Promise<void> {
+  const result = await env.db.prepare(`UPDATE notification_jobs SET forward_mode = 'relay', updated_at = ?
+    WHERE id IN (SELECT value FROM json_each(?)) AND status = 'processing' AND forward_mode = ''`)
+    .bind(Date.now(), JSON.stringify(jobIds)).run();
+  if ((result.meta.changes ?? 0) !== jobIds.length) throw new Error('Forward job lease lost before handover');
 }
 
 /** 收件、站内转发与所有目标邮箱均通过净化后的 MIME 中转。 */
@@ -352,6 +367,7 @@ export async function forwardReceivedMail(
             if (!prepared) throw new Error('Safe forward exceeded MIME size limit');
             const email = env.email;
             if (!email) throw new Error('Email sending binding unavailable');
+            await markHandover(env, claimed.map((row) => row.id));
             handedOver = true;
             const result = await email.send(prepared.message);
             sent = { providerMessageId: result?.messageId ?? null, rfcMessageId: prepared.messageId };
@@ -373,7 +389,7 @@ export async function forwardReceivedMail(
       }).where(and(sql`${notificationJobs.id} IN (SELECT value FROM json_each(${JSON.stringify(claimed.map((row) => row.id))}))`,
         inArray(notificationJobs.status, ['processing', 'unknown'])));
       if (recordReceipts && sent) {
-        await db.batch([write, ...deliveryRefInserts(db, {
+        await env.db.batch([d1Statement(env, write), ...deliveryRefInserts(env, {
           kind: 'forward', messageId: mail.messageId, sender, rfcMessageId: sent.rfcMessageId,
           ownerIds: claimed.map((row) => row.user_id), targets: [{ recipient: target, providerMessageId: sent.providerMessageId }],
         })]);
