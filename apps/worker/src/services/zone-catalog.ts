@@ -19,22 +19,23 @@ import {
   hostedDomains, settings, systemDomainOnboarding, users,
   type OnboardingAcceptance, type OnboardingPreflightSnapshot,
 } from '../db/schema.js';
+import { runLimited } from '../lib/concurrency.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { AppError, errorText } from '../lib/errors.js';
 import type { AuthUser, Env } from '../types.js';
 import { logAdminAction } from './audit.js';
 import {
-  catchAllTargetsWorker, CloudflareApiError, cloudflareCredentials, findZone, getAccountZone, getCatchAll, getRouting, getSendingDnsStatus,
-  listAccountZones, listSendingSubdomains, ZONE_PAGE_SIZE,
-  type CfCatchAll, type CfList, type CfPage, type CfZone, type CloudflareCredentials,
+  catchAllTargetsWorker, cfBusyError, cloudflareCredentials, findEnclosingZone, findZone, getAccountZone, getCatchAll, getRouting,
+  isThrottled, listAccountZones, ZONE_PAGE_SIZE,
+  type CfCall, type CfCatchAll, type CfList, type CfPage, type CfZone, type CloudflareCredentials,
 } from './cloudflare.js';
 import {
   ACTIVE_ONBOARDING_COUNT_SQL, hostedTakenSql, ONBOARDING_TERMINAL_SQL, SYSTEM_DOMAIN_COUNT_SQL, maxPendingTotalSql, PENDING_ZONES_TOTAL_SQL,
   systemDomainListedSql,
 } from './domain-occupancy.js';
 import {
-  check, dnssecState, fingerprintOf, INSPECT_CF_CALLS, inspectionReads, inspectMailConfig, lookupRegistrar, planMailChanges,
-  type CfRead, type MailInspection, type MailPlan,
+  check, dnssecState, fingerprintOf, INSPECT_CF_CALLS, inspectionReads, inspectMailConfig, lookupRegistrar, planMailChanges, readSending,
+  routingReady, type CfRead, type MailInspection, type MailPlan,
 } from './mail-provisioning.js';
 import { andGuards, counterResult, counterStatement, counterWithinGuard, minuteWindow, type CounterGuard } from './rate-counter.js';
 import { getSettings, mergeSettingRows } from './setting.js';
@@ -76,8 +77,6 @@ export function cfBudgetGuard(calls: number, now = Date.now(), ceiling = MAX_SYS
     { sql: `${BACKOFF_UNTIL_SQL} <= ?`, params: [now] });
 }
 
-export const cfBusyError = (): AppError => new AppError('rate_limited', 'Cloudflare 接口繁忙，请稍后再试');
-
 /** 预占 calls 次调用额度（与退避检查同一条语句）；不够或在退避期内返回 false */
 export async function reserveCfCalls(env: Env, calls: number, ceiling = MAX_SYSTEM_DOMAIN_CF_CALLS): Promise<boolean> {
   if (calls <= 0) return true;
@@ -91,8 +90,8 @@ export async function requireCfCalls(env: Env, calls: number): Promise<void> {
 }
 
 /** Cloudflare 429 的 retry-after 秒数（没有该头为 0）；不是 429 返回 null */
-export function throttleSeconds(error: unknown): number | null {
-  return error instanceof CloudflareApiError && error.status === 429 ? (error.retryAfter ?? 0) : null;
+function throttleSeconds(error: unknown): number | null {
+  return isThrottled(error) ? (error.retryAfter ?? 0) : null;
 }
 
 /** 设置全局退避：now + max(retryAfter, 300) 秒，只延长不缩短；写入失败只记日志 */
@@ -117,7 +116,7 @@ export async function noteThrottle(env: Env, ...errors: unknown[]): Promise<void
 async function cfReadError(env: Env, error: unknown, what: string): Promise<AppError> {
   if (error instanceof AppError) return error;
   await noteThrottle(env, error);
-  if (throttleSeconds(error) !== null) return cfBusyError();
+  if (isThrottled(error)) return cfBusyError();
   return new AppError('internal', `读取 Cloudflare ${what}失败：${errorText(error)}`);
 }
 
@@ -143,7 +142,10 @@ export function clearZoneCatalogCache(): void {
  */
 export async function listCatalogZones(env: Env, creds: CloudflareCredentials, refresh = false): Promise<CfPage<CfZone>> {
   const cached = zoneCache;
-  if (!refresh && cached?.accountId === creds.accountId && Date.now() - cached.at < ZONE_CACHE_MS) return cached.page;
+  const fresh = cached !== null && Date.now() - cached.at < ZONE_CACHE_MS;
+  if (!refresh && fresh && cached.accountId === creds.accountId) return cached.page;
+  // 过期的缓存不再常驻（本次仍按它的总数预占）
+  if (!fresh) zoneCache = null;
   const estimate = zonePages(cached?.page.total ?? null);
   await requireCfCalls(env, estimate);
   let list: CfList<CfZone>;
@@ -381,7 +383,7 @@ export async function evaluateNewZone(env: Env, creds: CloudflareCredentials, do
 
 const HIDDEN_KEY = 'system_domains';
 /** 隐藏列表不限个数（与账户里的 zone 一样多也行），只按 settings 单行的存储体积兜底（D1 单行约 2MB） */
-export const MAX_HIDDEN_ZONES_BYTES = 1024 * 1024;
+const MAX_HIDDEN_ZONES_BYTES = 1024 * 1024;
 
 function parseHidden(value: string | null | undefined): SystemDomainHiddenZones {
   try {
@@ -567,16 +569,28 @@ interface Patrol {
 /** 本轮收到了 429：中止 */
 class PatrolThrottled extends Error {}
 
-/** 一次只读调用：计数；429 记下后抛出 PatrolThrottled 中止本轮，其他失败作为读取失败返回（不当作漂移） */
-async function patrolRead<T>(patrol: Patrol, call: () => Promise<T>): Promise<CfRead<T>> {
-  if (patrol.throttle !== undefined) throw new PatrolThrottled();
-  patrol.calls += 1;
+/** 巡检的单次调用：计数；本轮已收到 429 时不再发起，收到 429 记下后抛出 PatrolThrottled 中止本轮 */
+function patrolCall(patrol: Patrol): CfCall {
+  return async (request) => {
+    if (patrol.throttle !== undefined) throw new PatrolThrottled();
+    patrol.calls += 1;
+    try {
+      return await request();
+    } catch (error) {
+      if (!isThrottled(error)) throw error;
+      patrol.throttle ??= error;
+      throw new PatrolThrottled();
+    }
+  };
+}
+
+/** 一项读取（可含多次调用）：429 以外的失败作为读取失败返回（不当作漂移） */
+async function patrolRead<T>(read: Promise<T>): Promise<CfRead<T>> {
   try {
-    return { ok: true, value: await call() };
+    return { ok: true, value: await read };
   } catch (error) {
-    if (throttleSeconds(error) === null) return { ok: false, error };
-    patrol.throttle ??= error;
-    throw new PatrolThrottled();
+    if (error instanceof PatrolThrottled) throw error;
+    return { ok: false, error };
   }
 }
 
@@ -588,6 +602,7 @@ const describeCatchAll = (rule: CfCatchAll): string => {
 /** 巡检一个系统域名：zone 已激活；与 zone 同名时另看收件路由已开启、catch-all 指向本 Worker；发信子域已接入且 DNS 就绪 */
 async function patrolDomain(patrol: Patrol, domain: string): Promise<void> {
   const { creds } = patrol;
+  const call = patrolCall(patrol);
   const drifts: { check: PatrolCheck; expected: string; actual: string }[] = [];
   const unread: { check: PatrolCheck; error: string }[] = [];
   const drift = (check: PatrolCheck, expected: string, actual: string) => drifts.push({ check, expected, actual });
@@ -597,39 +612,30 @@ async function patrolDomain(patrol: Patrol, domain: string): Promise<void> {
   };
 
   // 系统域名可能是某个 zone 的子域：先按同名找，找不到再逐级向上
-  let zone: CfZone | null = null;
-  let located = true;
-  const labels = domain.split('.');
-  for (let start = 0; start <= labels.length - 2 && !zone && located; start++) {
-    const found = await patrolRead(patrol, () => findZone(creds, labels.slice(start).join('.')));
-    if (readOk('zone', found)) zone = found.value;
-    else located = false;
-  }
-  if (located && !zone) drift('zone', 'active', 'missing');
+  const found = await patrolRead(findEnclosingZone(creds, domain, call));
+  const zone = readOk('zone', found) ? found.value : null;
+  if (found.ok && !zone) drift('zone', 'active', 'missing');
   else if (zone && zone.status !== 'active') drift('zone', 'active', zone.status);
   else if (zone) {
     const zoneId = zone.id;
     // 收件路由与 catch-all 是 zone 级配置，只核对与 zone 同名的系统域名；子域只看它自己的发信接入
     const apex = zone.name.toLowerCase() === domain;
     const [routing, catchAll, sending] = await Promise.all([
-      apex ? patrolRead(patrol, () => getRouting(creds, zoneId)) : null,
-      apex ? patrolRead(patrol, () => getCatchAll(creds, zoneId)) : null,
-      patrolRead(patrol, () => listSendingSubdomains(creds, zoneId)),
+      apex ? patrolRead(call(() => getRouting(creds, zoneId))) : null,
+      apex ? patrolRead(call(() => getCatchAll(creds, zoneId))) : null,
+      patrolRead(readSending(creds, zoneId, domain, call)),
     ]);
-    if (readOk('routing', routing) && !(routing.value.enabled && (routing.value.status === 'ready' || routing.value.status === 'unlocked'))) {
+    if (readOk('routing', routing) && !routingReady(routing.value)) {
       drift('routing', 'enabled ready', routing.value.enabled ? `enabled ${routing.value.status}` : 'disabled');
     }
     if (readOk('catchAll', catchAll) && !catchAllTargetsWorker(catchAll.value, creds.workerName)) {
       drift('catchAll', `enabled worker:${creds.workerName}`, describeCatchAll(catchAll.value));
     }
     if (readOk('sending', sending)) {
-      const subdomain = sending.value.find((item) => item.name.toLowerCase().replace(/\.$/, '') === domain) ?? null;
+      const { subdomain, dnsStatus } = sending.value;
       if (!subdomain) drift('sending', 'ready', 'missing');
       else if (subdomain.enabled === false) drift('sending', 'ready', 'disabled');
-      else {
-        const status = await patrolRead(patrol, () => getSendingDnsStatus(creds, zoneId, subdomain.tag));
-        if (readOk('sending', status) && status.value.status !== 'ready') drift('sending', 'ready', status.value.status);
-      }
+      else if (dnsStatus && dnsStatus.status !== 'ready') drift('sending', 'ready', dnsStatus.status);
     }
   }
 
@@ -647,7 +653,7 @@ async function patrolDomain(patrol: Patrol, domain: string): Promise<void> {
  * 没有 Cloudflare 凭据或在 429 退避期内时跳过；读到 429 设置全局退避并中止本轮。实际调用数补记到系统域名的调用额度。
  * 返回巡检完的域名数
  */
-export async function inspectSystemDomains(env: Env, opts: { deadline?: number } = {}): Promise<number> {
+export async function inspectSystemDomains(env: Env): Promise<number> {
   const creds = cloudflareCredentials(env);
   if (!creds) return 0;
   const domains = (await getSettings(env)).domains.list.map((entry) => entry.domain);
@@ -657,22 +663,18 @@ export async function inspectSystemDomains(env: Env, opts: { deadline?: number }
     console.warn('系统域名巡检跳过：Cloudflare 接口限流退避中');
     return 0;
   }
-  const deadline = opts.deadline ?? Date.now() + PATROL_DEADLINE_MS;
+  const deadline = Date.now() + PATROL_DEADLINE_MS;
   const patrol: Patrol = { creds, calls: 0 };
-  let next = 0;
   let inspected = 0;
-  const worker = async () => {
-    while (patrol.throttle === undefined && next < domains.length && Date.now() < deadline) {
-      const domain = domains[next++]!;
-      try {
-        await patrolDomain(patrol, domain);
-        inspected += 1;
-      } catch (error) {
-        if (!(error instanceof PatrolThrottled)) console.error(`系统域名 ${domain} 巡检失败:`, error);
-      }
+  await runLimited(domains, PATROL_CONCURRENCY, async (domain) => {
+    if (patrol.throttle !== undefined || Date.now() >= deadline) return;
+    try {
+      await patrolDomain(patrol, domain);
+      inspected += 1;
+    } catch (error) {
+      if (!(error instanceof PatrolThrottled)) console.error(`系统域名 ${domain} 巡检失败:`, error);
     }
-  };
-  await Promise.all(Array.from({ length: PATROL_CONCURRENCY }, worker));
+  });
   if (patrol.calls) {
     await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(), patrol.calls).run()
       .catch((error) => console.error('补记 Cloudflare 调用额度失败:', error));

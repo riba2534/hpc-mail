@@ -22,8 +22,8 @@ import type { AuthUser, Env, ExecCtx } from '../types.js';
 import { runDetached } from '../lib/http.js';
 import { logAdminAction } from './audit.js';
 import {
-  CloudflareApiError, cloudflareCredentials, createZone, deleteZone, findZone, getZone, isOutcomeUnknown, isTransientCloudflareError,
-  requestActivationCheck, zoneCreatedSince, zoneCreateRejection, type CfZone, type CloudflareCredentials,
+  cfBusyError, CloudflareApiError, cloudflareCredentials, createZone, deleteZone, findZone, getZone, isOutcomeUnknown, isThrottled,
+  isTransientCloudflareError, requestActivationCheck, zoneCreatedSince, zoneCreateRejection, type CfZone, type CloudflareCredentials,
 } from './cloudflare.js';
 import {
   ACTIVE_ONBOARDING_COUNT_SQL, hostedTakenSql, onboardingActiveSql, ONBOARDING_TERMINAL_SQL, SYSTEM_DOMAIN_COUNT_SQL,
@@ -35,9 +35,9 @@ import {
 import { counterStatement } from './rate-counter.js';
 import { domainsCasSql, invalidateSettingsMemory } from './setting.js';
 import {
-  acksOf, backOffCloudflare, cfBudgetGuard, cfBusyError, cfWindow, evaluateNewZone, evaluateZone, MAX_SYSTEM_DOMAINS,
+  acksOf, backOffCloudflare, cfBudgetGuard, cfWindow, evaluateNewZone, evaluateZone, MAX_SYSTEM_DOMAINS,
   noteThrottle, occupancyChecks, occupancyFacts, requireCfCalls, requireCredentials, reserveCfCalls, resolveAccountZone,
-  SYSTEM_DOMAIN_CF_SCOPE, throttleSeconds, zonesView, type Evaluation,
+  SYSTEM_DOMAIN_CF_SCOPE, zonesView, type Evaluation,
 } from './zone-catalog.js';
 
 type OnboardingRow = typeof systemDomainOnboarding.$inferSelect;
@@ -1024,7 +1024,7 @@ export async function confirmOnboarding(
     await save(run, {});
     if (error instanceof AppError) throw error;
     await noteThrottle(env, error);
-    if (error instanceof BudgetExhausted || throttleSeconds(error) !== null) throw cfBusyError();
+    if (error instanceof BudgetExhausted || isThrottled(error)) throw cfBusyError();
     throw new AppError('internal', `读取 Cloudflare 配置失败：${errorText(error)}`);
   }
   run.prepared = ev;

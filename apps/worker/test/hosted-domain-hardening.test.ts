@@ -981,6 +981,32 @@ describe('审计修复：生命周期', () => {
     expect(await rowOf(row.id)).toMatchObject({ status: 'deleting', lastError: '删除 Cloudflare 配置失败：boom' });
   });
 
+  it('删除时撤发信接入遇到 Cloudflare 限流：不再发删除 zone 的请求，保留删除中且不按失败退避，下一轮照常完成', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const checkedAt = ago(10 * MINUTE);
+    const row = await seed(cf, owner.id, f.domain('del429'), { status: 'deleting', checkedAt });
+    const zoneId = row.zoneId!;
+    const sendingPath = `/zones/${zoneId}/email/sending/subdomains/${row.sendingTag}`;
+    cf.state.throttle = (method, path) => method === 'DELETE' && path === sendingPath;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await syncDueHostedDomains(runtime, 50);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('限流'));
+    } finally {
+      warn.mockRestore();
+    }
+    expect(cf.calls).toEqual([`DELETE ${sendingPath}`]);
+    expect(cf.zones.has(zoneId)).toBe(true);
+    expect(await rowOf(row.id)).toMatchObject({ status: 'deleting', lastError: '', checkedAt, syncLeaseUntil: null });
+
+    cf.state.throttle = null;
+    await syncDueHostedDomains(runtime, 50);
+    expect(cf.calls).toContain(`DELETE /zones/${zoneId}`);
+    expect(await db.select().from(hostedDomains).where(eq(hostedDomains.id, row.id)).get()).toBeUndefined();
+  });
+
   it('恢复暂停：还没建好 zone 的占位行回到 pending（不可收信），超时的占位随即释放；有 zone 的照常核对', async () => {
     const cf = fakeCloudflare();
     const f = await fixture();

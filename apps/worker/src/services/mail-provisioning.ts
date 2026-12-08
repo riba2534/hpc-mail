@@ -14,9 +14,9 @@ import { errorText } from '../lib/errors.js';
 import { dohAnswers, dohQuery, PUBLIC_LOOKUP_TIMEOUT_MS, rdapDomain, RR } from '../lib/public-dns.js';
 import { CF_SPF_INCLUDE, decodeTxtContent, isSpfContent, mergeCloudflareSpf } from '../lib/spf.js';
 import {
-  catchAllTargetsWorker, CloudflareApiError, createSendingSubdomain, deleteDnsRecord, enableRouting, getCatchAll, getDnsRecord, getRouting, getSendingDnsStatus,
-  isOutcomeUnknown, listRoutingRules, listSendingSubdomains, putCatchAllWorker, queryDnsRecords, repairSendingDns, updateDnsRecord,
-  type CfCatchAll, type CfDnsRecord, type CfPage, type CfRouting, type CfRoutingRule, type CfSendingDnsStatus, type CfSendingSubdomain,
+  catchAllTargetsWorker, CloudflareApiError, createSendingSubdomain, deleteDnsRecord, directCall, enableRouting, getCatchAll, getDnsRecord, getRouting,
+  getSendingDnsStatus, isOutcomeUnknown, listRoutingRules, listSendingSubdomains, putCatchAllWorker, queryDnsRecords, repairSendingDns, updateDnsRecord,
+  type CfCall, type CfCatchAll, type CfDnsRecord, type CfPage, type CfRouting, type CfRoutingRule, type CfSendingDnsStatus, type CfSendingSubdomain,
   type CfZone, type CloudflareCredentials,
 } from './cloudflare.js';
 
@@ -168,12 +168,16 @@ function pageOf<T>(result: CfRead<CfPage<T>> | null): { items: T[] } | { error: 
 // ---------------------------------------------------------------------------
 // inspect
 
-async function readSending(creds: CloudflareCredentials, zoneId: string, domain: string) {
-  const list = await listSendingSubdomains(creds, zoneId);
+/** 发信子域（按名称匹配）与它的 DNS 状态（未接入或已停用时为 null）；每次调用经 call 发起 */
+export async function readSending(creds: CloudflareCredentials, zoneId: string, domain: string, call: CfCall = directCall) {
+  const list = await call(() => listSendingSubdomains(creds, zoneId));
   const subdomain = list.find((item) => sameName(item.name, domain)) ?? null;
-  const dnsStatus = subdomain && subdomain.enabled !== false ? await getSendingDnsStatus(creds, zoneId, subdomain.tag) : null;
+  const dnsStatus = subdomain && subdomain.enabled !== false ? await call(() => getSendingDnsStatus(creds, zoneId, subdomain.tag)) : null;
   return { subdomain, dnsStatus, count: list.length };
 }
+
+/** 收件路由已开启且可收信（unlocked 是记录被手动解锁，仍可收信） */
+export const routingReady = (routing: CfRouting): boolean => routing.enabled && (routing.status === 'ready' || routing.status === 'unlocked');
 
 /** 只读预检：并行读取，不吞错；zone 未激活时只返回 zone 本身 */
 export async function inspectMailConfig(creds: CloudflareCredentials, zone: CfZone, domain: string): Promise<MailInspection> {
@@ -861,7 +865,7 @@ async function readSnapshot(
     read(readSending(creds, zoneId, domain)),
   ]);
   const routingState: SystemDomainStepState = !routing.ok ? 'unknown'
-    : routing.value.enabled && (routing.value.status === 'ready' || routing.value.status === 'unlocked') ? 'ready'
+    : routingReady(routing.value) ? 'ready'
       : routing.value.enabled ? 'conflict' : 'missing';
   const sendingValue = sending.ok ? sending.value : null;
   const sendingState: SystemDomainStepState = !sending.ok ? 'unknown'
