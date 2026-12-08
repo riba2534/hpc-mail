@@ -15,6 +15,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 function beforeStatement(pattern: RegExp, hook: () => Promise<void>): Env {
   let triggered = false;
+  let selected = false;
   const wrap = (statement: D1PreparedStatement, intercept: boolean): D1PreparedStatement => new Proxy(statement, {
     get(target, property) {
       if (property === 'bind') return (...args: unknown[]) => wrap(target.bind(...args), intercept);
@@ -30,7 +31,8 @@ function beforeStatement(pattern: RegExp, hook: () => Promise<void>): Env {
     },
   });
   return { ...env, db: new Proxy(env.db, { get(target, property) {
-    if (property === 'prepare') return (query: string) => wrap(target.prepare(query), pattern.test(query));
+    if (property === 'prepare') return (query: string) => { const match = pattern.test(query); selected ||= match; return wrap(target.prepare(query), match); };
+    if (property === 'batch') return async (statements: D1PreparedStatement[]) => { if (selected && !triggered) { triggered = true; await hook(); } return target.batch(statements); };
     const method = Reflect.get(target, property);
     return typeof method === 'function' ? method.bind(target) : method;
   } }) } as Env;

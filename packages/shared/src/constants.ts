@@ -98,6 +98,8 @@ export const API_KEY_PREFIX = 'hpcm_';
 export const DEFAULT_API_RATE_LIMIT = 120;
 export const MAX_API_RATE_LIMIT = 600;
 export const MAX_API_KEYS_PER_USER = 10;
+/** 每个用户同时有效的登录会话上限：新登录超出时吊销最早创建的会话（脚本反复登录不再无限堆积会话） */
+export const MAX_ACTIVE_SESSIONS_PER_USER = 50;
 export const MAX_API_USER_REQUESTS_PER_MINUTE = 1200;
 export const MAX_API_GLOBAL_REQUESTS_PER_MINUTE = 10000;
 export const MAX_WAIT_POLLS_PER_USER_PER_MINUTE = 120;
