@@ -365,6 +365,8 @@ export const hostedDomains = sqliteTable(
     syncLeaseUntil: integer('sync_lease_until', { mode: 'timestamp_ms' }),
     /** 首次确认 Cloudflare 中查不到该 zone 的时间：间隔复核仍查不到才判为已迁走，期间可照常收信 */
     zoneMissingAt: integer('zone_missing_at', { mode: 'timestamp_ms' }),
+    /** 进入等待 NS（添加、重新接入，或曾生效后 zone 回到 pending）的时间：到期撤回、等待退避与 expiresAt 都按它；zone 生效或迁走时清空 */
+    pendingSince: integer('pending_since', { mode: 'timestamp_ms' }),
     updatedAt: integer('updated_at', { mode: 'timestamp_ms' }).notNull().default(sql`(unixepoch() * 1000)`),
     createdAt: createdAtColumn(),
   },

@@ -1,5 +1,5 @@
 import {
-  HOSTED_DOMAIN_USABLE_STATUSES,
+  HOSTED_DOMAIN_USABLE_STATUSES, RESERVED_USERNAMES,
   type AdminHostedDomainsQuery, type HostedDomain, type HostedDomainMember, type HostedDomainRole, type HostedDomainSteps,
   type HostedDomainStepState, type HostedDomainTransferResult, type HostedDomainsHealth, type Page, type Settings, type TransferHostedDomainRequest,
 } from '@hpc-mail/shared';
@@ -16,7 +16,7 @@ import { logAdminAction } from './audit.js';
 import { subscribeHostedDomainEvents } from './event-subscriptions.js';
 import {
   assertZonesVisible, CloudflareApiError, catchAllTargetsWorker, cloudflareCredentials, countZones, createSendingSubdomain, createZone, deleteSendingSubdomain,
-  deleteZone, enableRouting, findZone, getCatchAll, getRouting, getSendingDnsStatus, getZone, isCloudflareNotFound,
+  deleteZone, enableRouting, findZone, getCatchAll, getRouting, getSendingDnsStatus, getZone, isCloudflareNotFound, isOutcomeUnknown,
   isTransientCloudflareError, listSendingSubdomains, putCatchAll, repairSendingDns, requestActivationCheck, verifyToken,
   zoneCreatedSince, zoneCreateRejection, type CfZone, type CloudflareCredentials, type ZoneDeleteGuard,
 } from './cloudflare.js';
@@ -85,6 +85,17 @@ export const CHECK_CF_CALLS = 4;
 /** 重新接入：zone 仍在时读 zone、请求复查后再核对一次约 6 次；zone 已删除时确认失踪（含自检）、按名称查找并重建共 5 次 */
 export const RECONNECT_CF_CALLS = 6;
 const SITE_BUSY = '当前域名操作较多，请稍后再试';
+const CF_BUSY = 'Cloudflare 接口繁忙，请稍后再试';
+
+/**
+ * Cloudflare 限流（429）：请求没有被处理。巡检遇到时不吞掉继续发写请求、不推进 checked_at，
+ * 原样抛出让定时任务中止本轮；用户操作经 rethrowBusy 返回 429
+ */
+const isRateLimited = (error: unknown) => error instanceof CloudflareApiError && error.status === 429;
+
+function rethrowBusy(error: unknown): never {
+  throw isRateLimited(error) ? new AppError('rate_limited', CF_BUSY) : error;
+}
 
 /** 功能可用：设置总开关打开且 Worker 配置了 Cloudflare 凭据 */
 export function hostedDomainsAvailable(env: Env, settings: Pick<Settings, 'hosted_domains'>): boolean {
@@ -130,6 +141,14 @@ interface ViewRow {
   memberCount: number;
   mailboxCount: number;
   isMember: number;
+}
+
+/**
+ * 进入等待 NS 的时间。没有记录时（旧版本写入的行）：从未生效的按创建时间；曾生效的不知道何时回到等待，
+ * 按 now 起算，宁可晚撤回也不按最初的添加时间误删 zone
+ */
+function pendingStart(row: Pick<HostedRow, 'pendingSince' | 'activatedAt' | 'createdAt'>, now: Date): Date {
+  return row.pendingSince ?? (row.activatedAt ? now : row.createdAt);
 }
 
 function stepsOf(row: HostedRow): HostedDomainSteps {
@@ -191,16 +210,18 @@ function toView(view: ViewRow, viewer: Viewer, pendingDays: number): HostedDomai
     createdAt: row.createdAt.toISOString(),
     activatedAt: iso(row.activatedAt),
     checkedAt: iso(row.checkedAt),
-    // 重新接入后的 pending 保留生效时间，不按等待期限删除
-    expiresAt: row.status === 'pending' ? new Date(row.createdAt.getTime() + pendingDays * DAY).toISOString() : null,
+    // 从进入等待（添加、重新接入或曾生效后 zone 回到 pending）起算，与到期撤回同一口径
+    expiresAt: row.status === 'pending' ? new Date(pendingStart(row, new Date()).getTime() + pendingDays * DAY).toISOString() : null,
   };
 }
 
-async function loadViews(env: Env, viewer: Viewer, where: SQL | undefined, limit = 500): Promise<HostedDomain[]> {
+/** limit 缺省时不截断：列表与 Cloudflare 账户里的托管域名一致 */
+async function loadViews(env: Env, viewer: Viewer, where: SQL | undefined, limit?: number): Promise<HostedDomain[]> {
+  const query = createDb(env).select(viewColumns(viewer.id)).from(hostedDomains)
+    .leftJoin(users, eq(users.id, hostedDomains.userId))
+    .where(where).orderBy(desc(hostedDomains.id));
   const [rows, settings] = await Promise.all([
-    createDb(env).select(viewColumns(viewer.id)).from(hostedDomains)
-      .leftJoin(users, eq(users.id, hostedDomains.userId))
-      .where(where).orderBy(desc(hostedDomains.id)).limit(limit).all(),
+    limit === undefined ? query.all() : query.limit(limit).all(),
     getSettings(env),
   ]);
   return rows.map((row) => toView(row as ViewRow, viewer, settings.hosted_domains.pendingDays))
@@ -273,7 +294,7 @@ export async function listMyHostedDomains(env: Env, viewer: Viewer): Promise<Hos
   ));
 }
 
-/** 全站托管域名，按 id 倒序：page 为 null 时返回数组（旧行为，最多 1000 条），否则返回一页 */
+/** 全站托管域名，按 id 倒序：page 为 null 时返回全部（旧行为的数组，不截断），否则返回一页 */
 export async function listAllHostedDomains(
   env: Env, viewer: Viewer, query: Pick<AdminHostedDomainsQuery, 'status' | 'q'>, page: PageRequest | null = null,
 ): Promise<HostedDomain[] | Page<HostedDomain>> {
@@ -285,7 +306,7 @@ export async function listAllHostedDomains(
     conditions.push(or(sql`instr(${hostedDomains.domain}, ${query.q}) > 0`,
       sql`${hostedDomains.userId} IN (SELECT id FROM users WHERE instr(lower(username), ${query.q}) > 0)`));
   }
-  if (!page) return loadViews(env, viewer, and(...conditions), 1000);
+  if (!page) return loadViews(env, viewer, and(...conditions));
   if (page.cursorId) conditions.push(lt(hostedDomains.id, page.cursorId));
   // 管理员对每个域名都有权限，loadViews 不会滤掉行，多取的一条照常用来判断下一页
   return toPage(await loadViews(env, viewer, and(...conditions), fetchLimit(page)), page.limit, (view) => view.id);
@@ -301,6 +322,8 @@ function createZoneError(error: unknown): AppError {
   const rejection = zoneCreateRejection(error);
   if (rejection) return rejection;
   if (error.has(1118)) return new AppError('rate_limited', '站长的 Cloudflare 账户暂时不能添加更多域名，请稍后再试或联系管理员');
+  // 其他 429 是接口限流：请求没有被处理，不留占位
+  if (error.status === 429) return new AppError('rate_limited', CF_BUSY);
   return new AppError('internal', `Cloudflare 创建域名失败：${error.message}`);
 }
 
@@ -376,8 +399,8 @@ export async function createHostedDomain(env: Env, viewer: Viewer, domain: strin
   const reservedAt = Date.now();
   const [userCount, reservation] = await env.db.batch([
     counterStatement(env, HOSTED_CREATE_RATE_SCOPE, String(viewer.id), window),
-    env.db.prepare(`INSERT INTO hosted_domains (domain, user_id, status, created_at)
-    SELECT ?1, ?2, 'pending', ?11
+    env.db.prepare(`INSERT INTO hosted_domains (domain, user_id, status, created_at, pending_since)
+    SELECT ?1, ?2, 'pending', ?11, ?11
     WHERE (SELECT count FROM rate_counters WHERE scope = ?7 AND subject = ?8 AND "window" = ?9) <= ?10
       AND COALESCE((SELECT count FROM rate_counters WHERE scope = ?12 AND subject = 'all' AND "window" = ?9), 0) + ?13 <= ?14
       AND NOT EXISTS (SELECT 1 FROM hosted_domains WHERE domain = ?1)
@@ -412,8 +435,8 @@ export async function createHostedDomain(env: Env, viewer: Viewer, domain: strin
     }
     zone = await createZone(creds, domain);
   } catch (error) {
-    // 超时或 5xx 时 zone 可能已经建好：保留占位，由定时任务按名称找回或释放
-    if (isTransientCloudflareError(error) && !(error instanceof AppError)) {
+    // 超时或 5xx 时 zone 可能已经建好：保留占位，由定时任务按名称找回或释放。429 是明确没有执行，与确定性失败一样释放占位
+    if (isOutcomeUnknown(error) && !(error instanceof AppError)) {
       throw new AppError('internal', 'Cloudflare 暂时没有响应，系统会在约 10 分钟内确认结果，请稍后刷新「我的域名」查看');
     }
     await env.db.prepare('DELETE FROM hosted_domains WHERE id = ? AND zone_id IS NULL').bind(id).run();
@@ -460,7 +483,7 @@ interface MailConfig {
 
 /**
  * 补齐收发配置，每一步先读后写、可重复执行。zoneActive=false 时跳过只能在激活后开启的 Email Routing，
- * 其余步骤的失败由调用方忽略。
+ * 其余步骤的失败由调用方忽略。遇到 Cloudflare 限流立即抛出，不再发后续请求。
  */
 async function ensureMailConfig(creds: CloudflareCredentials, row: HostedRow, zoneActive: boolean): Promise<MailConfig> {
   const zoneId = row.zoneId!;
@@ -471,27 +494,34 @@ async function ensureMailConfig(creds: CloudflareCredentials, row: HostedRow, zo
   const fail = (step: string, error: unknown) => {
     if (!out.error) out.error = `${step}：${errorText(error)}`;
   };
-  // 超时、5xx、限流：结果不确定，保留上次核对的状态，避免一次抖动就挡住收发
+  // 超时、5xx：结果不确定，保留上次核对的状态，避免一次抖动就挡住收发
   const settled = (error: unknown) => !isTransientCloudflareError(error);
+  // 读失败时改走写入补齐；限流时原样抛出，不再发写请求，由调用方中止并保留原状态
+  const orFallback = <T, F>(read: Promise<T>, fallback: F) => read.catch((error: unknown) => {
+    if (isRateLimited(error)) throw error;
+    return fallback;
+  });
 
   if (zoneActive) {
     try {
-      let routing = await getRouting(creds, zoneId).catch(() => null);
+      let routing = await orFallback(getRouting(creds, zoneId), null);
       if (!routing?.enabled || routing.status !== 'ready') routing = await enableRouting(creds, zoneId);
       out.routingStatus = routing.status ?? '';
       if (out.routingStatus !== 'ready') fail('收件路由', `Cloudflare 状态为 ${out.routingStatus || '未知'}`);
     } catch (error) {
+      if (isRateLimited(error)) throw error;
       if (settled(error)) out.routingStatus = '';
       fail('收件路由', error);
     }
   }
 
   try {
-    const rule = await getCatchAll(creds, zoneId).catch(() => undefined);
+    const rule = await orFallback(getCatchAll(creds, zoneId), undefined);
     out.catchAllReady = catchAllTargetsWorker(rule, creds.workerName)
       || catchAllTargetsWorker(await putCatchAll(creds, zoneId), creds.workerName);
     if (!out.catchAllReady) fail('全部地址投递', '规则未指向本站 Worker');
   } catch (error) {
+    if (isRateLimited(error)) throw error;
     if (settled(error)) out.catchAllReady = false;
     fail('全部地址投递', error);
   }
@@ -513,6 +543,7 @@ async function ensureMailConfig(creds: CloudflareCredentials, row: HostedRow, zo
       fail('发信', `Cloudflare 状态为 ${status.status}${codes ? `（${codes}）` : ''}`);
     }
   } catch (error) {
+    if (isRateLimited(error)) throw error;
     // 发信接入被删除后标签失效：清掉标签，下次重新接入
     if (isCloudflareNotFound(error)) out.sendingTag = null;
     if (settled(error)) out.sendingStatus = '';
@@ -604,6 +635,8 @@ async function teardown(env: Env, creds: CloudflareCredentials, row: HostedRow):
       await deleteZone(creds, zoneId, row.domain, await zoneGuard(env, row));
     }
   } catch (error) {
+    // 限流：没有删到，不按失败退避，留给下一轮
+    if (isRateLimited(error)) throw error;
     // 进入删除中时写过 updatedAt，之后的失败重试只改 lastError 与 checkedAt，所以它就是开始删除的时间
     const elapsed = Date.now() - row.updatedAt.getTime();
     const log = elapsed >= TEARDOWN_STUCK_MS ? console.error : console.warn;
@@ -669,17 +702,20 @@ async function claimOne(env: Env, id: number): Promise<SyncClaim | null> {
 }
 
 /**
- * 到期条件：开通中与删除中每轮处理，删除中的 Cloudflare 配置删除失败后改为每 30 分钟；等待 NS 按创建时长退避（1 小时内每 4 分钟、1 天内每 15 分钟、之后每小时，
- * 只读 zone 状态）；异常与 zone 仍在的已迁走（用户可能改回 NS）每 30 分钟；已生效与 zone 已删除的已迁走每天一次。
+ * 到期条件：开通中与删除中每轮处理，删除中的 Cloudflare 配置删除失败后改为每 30 分钟；等待 NS 按进入等待的时长退避（1 小时内每 4 分钟、1 天内每 15 分钟、之后每小时，
+ * 只读 zone 状态）；异常与 zone 仍在的已迁走（用户可能改回 NS）每 30 分钟；zone 已删除的已迁走在失踪复核完成前（没有失踪时间的旧行，
+ * 或首次发现后还没隔 MISSING_CONFIRM_MS 再核对过）同样每 30 分钟；已生效与已确认 zone 删除的已迁走每天一次。
  * 每个分支都以 status 等值开头，走 idx_hosted_domains_status
  */
 function dueCondition(now: number): SQL {
   return sql`(status = 'provisioning'
     OR (status = 'deleting' AND (last_error = '' OR COALESCE(checked_at, 0) < ${now - TEARDOWN_RETRY_MS}))
-    OR (status = 'pending' AND COALESCE(checked_at, 0) < CASE WHEN created_at > ${now - HOUR} THEN ${now - 4 * MINUTE}
-      WHEN created_at > ${now - DAY} THEN ${now - 15 * MINUTE} ELSE ${now - HOUR} END)
+    OR (status = 'pending' AND COALESCE(checked_at, 0) < CASE WHEN COALESCE(pending_since, created_at) > ${now - HOUR} THEN ${now - 4 * MINUTE}
+      WHEN COALESCE(pending_since, created_at) > ${now - DAY} THEN ${now - 15 * MINUTE} ELSE ${now - HOUR} END)
     OR (status = 'error' AND COALESCE(checked_at, 0) < ${now - 30 * MINUTE})
     OR (status = 'moved' AND zone_status = 'moved' AND COALESCE(checked_at, 0) < ${now - 30 * MINUTE})
+    OR (status = 'moved' AND zone_status = 'missing' AND COALESCE(checked_at, 0) < ${now - 30 * MINUTE}
+      AND (zone_missing_at IS NULL OR COALESCE(checked_at, 0) < zone_missing_at + ${MISSING_CONFIRM_MS}))
     OR (status IN ('active', 'moved') AND COALESCE(checked_at, 0) < ${now - DAY}))`;
 }
 
@@ -744,7 +780,7 @@ export async function notifyHostedDomainMoved(
 async function markMoved(
   env: Env, { row, lease }: SyncClaim, fields: Partial<typeof hostedDomains.$inferInsert>, ctx?: ExecCtx | null,
 ): Promise<boolean> {
-  const saved = await saveChecked(env, row.id, { ...fields, status: 'moved' }, lease);
+  const saved = await saveChecked(env, row.id, { ...fields, status: 'moved', pendingSince: null }, lease);
   if (saved && row.status !== 'moved') {
     await emitHostedDomainTransitions(env, row, { status: 'moved', zoneStatus: fields.zoneStatus ?? row.zoneStatus });
     await notifyHostedDomainMoved(env, { ...row, zoneStatus: fields.zoneStatus ?? row.zoneStatus }, ctx);
@@ -776,8 +812,8 @@ async function zoneGone(env: Env, creds: CloudflareCredentials, claim: SyncClaim
 }
 
 /**
- * 重新接入后到期仍未改 NS：撤回这次接入，删除新建的 zone 并回到 moved/missing，不再占等待额度；
- * 地址、邮件与成员保留，可以再点「重新接入」。删除 zone 失败保留 pending 等下一轮
+ * 曾生效的域名进入等待（重新接入，或 zone 回到 pending）后到期仍未改好 NS：撤回这次接入，删除 zone 并回到 moved/missing，
+ * 不再占等待额度；地址、邮件与成员保留，可以再点「重新接入」。删除 zone 失败保留 pending 等下一轮
  */
 async function expireReconnect(
   env: Env, creds: CloudflareCredentials, claim: SyncClaim, now: Date, pendingDays: number, ctx?: ExecCtx | null,
@@ -786,12 +822,13 @@ async function expireReconnect(
   try {
     if (row.zoneId) await deleteZone(creds, row.zoneId, row.domain, await zoneGuard(env, row));
   } catch (error) {
+    if (isRateLimited(error)) throw error;
     return saveChecked(env, row.id, { lastError: `撤回到期的重新接入失败：${errorText(error)}`, checkedAt: now }, lease);
   }
   // 与其他转入 moved 的路径一样发 hosted_domain.moved 事件并提醒所有者
   return markMoved(env, claim, {
     zoneStatus: 'missing', zoneMissingAt: now, routingStatus: '', catchAllReady: false, sendingStatus: '', sendingTag: null,
-    lastError: `重新接入后 ${pendingDays} 天内未完成 NS 修改，已撤回；改好 NS 前可再次重新接入`, checkedAt: now,
+    lastError: `进入等待后 ${pendingDays} 天内未完成 NS 修改，已撤回接入；改好 NS 前可再次重新接入`, checkedAt: now,
   }, ctx);
 }
 
@@ -813,12 +850,15 @@ async function syncClaimed(env: Env, creds: CloudflareCredentials, claim: SyncCl
   try {
     zone = await getZone(creds, row.zoneId, row.domain);
   } catch (error) {
+    if (isRateLimited(error)) throw error;
     return saveChecked(env, row.id, { lastError: `查询 Cloudflare 失败：${errorText(error)}`, checkedAt: now }, lease);
   }
   if (!zone) return zoneGone(env, creds, claim, now, opts.ctx);
   if (zone.status === 'pending' || zone.status === 'initializing') {
     const { hosted_domains: cfg } = await getSettings(env);
-    if (row.status === 'pending' && now.getTime() > row.createdAt.getTime() + cfg.pendingDays * DAY) {
+    // 到期按进入等待的时间算：曾生效的域名 zone 回到 pending 时从这一刻起算，不按最初的添加时间
+    const pendingSince = pendingStart(row, now);
+    if (row.status === 'pending' && now.getTime() > pendingSince.getTime() + cfg.pendingDays * DAY) {
       if (!row.activatedAt) {
         await dropPending(env, creds, row, `${cfg.pendingDays} 天内未完成 NS 修改，已自动删除`);
         return false;
@@ -829,7 +869,7 @@ async function syncClaimed(env: Env, creds: CloudflareCredentials, claim: SyncCl
     const dnssec = await hasDnssec(row.domain).catch(() => row.dnssec);
     return saveChecked(env, row.id, {
       status: 'pending', zoneStatus: zone.status, nameServers: zone.name_servers ?? row.nameServers,
-      dnssec, zoneMissingAt: null, lastError: '', checkedAt: now,
+      dnssec, zoneMissingAt: null, pendingSince, lastError: '', checkedAt: now,
     }, lease);
   }
   if (zone.status === 'moved') {
@@ -853,6 +893,7 @@ async function syncClaimed(env: Env, creds: CloudflareCredentials, claim: SyncCl
     sendingTag: config.sendingTag,
     dnssec: false,
     zoneMissingAt: null,
+    pendingSince: null,
     lastError: ready ? '' : config.error,
     checkedAt: now,
   }, lease);
@@ -861,16 +902,20 @@ async function syncClaimed(env: Env, creds: CloudflareCredentials, claim: SyncCl
   return saved;
 }
 
-/** 核对单个域名：先领租约，正被其他请求或定时任务核对（或已暂停、不存在）时不调用 Cloudflare */
+/**
+ * 核对单个域名：先领租约，正被其他请求或定时任务核对（或已暂停、不存在）时不调用 Cloudflare。
+ * Cloudflare 限流时不写回核对结果，抛出 429 rate_limited
+ */
 export async function syncHostedDomain(env: Env, id: number, opts: SyncOptions = {}): Promise<void> {
   const base = cloudflareCredentials(env);
   if (!base) return;
   const claim = await claimOne(env, id);
-  if (claim) await runClaim(env, base, claim, opts);
+  if (claim) await runClaim(env, base, claim, opts).catch(rethrowBusy);
 }
 
 /**
  * 定时任务：按到期条件分批领取租约并发处理，在时间预算内循环领取下一批；到期没处理的释放租约留给下一轮。
+ * 遇到 Cloudflare 限流立即中止本轮：还没开始的域名释放租约、不推进 checked_at，留给下一轮，避免自己的请求把限流拖长。
  * 返回处理的域名数
  */
 export async function syncDueHostedDomains(env: Env, limit = 10): Promise<number> {
@@ -879,13 +924,14 @@ export async function syncDueHostedDomains(env: Env, limit = 10): Promise<number
   const deadline = Date.now() + SYNC_BUDGET_MS;
   const seen: number[] = [];
   let processed = 0;
-  while (Date.now() < deadline) {
+  let throttled = false;
+  while (!throttled && Date.now() < deadline) {
     const batch = await claimDue(env, limit, seen);
     if (!batch.rows.length) break;
     seen.push(...batch.rows.map((row) => row.id));
     const skipped: number[] = [];
     await runLimited(batch.rows, SYNC_CONCURRENCY, async (row) => {
-      if (Date.now() >= deadline) {
+      if (throttled || Date.now() >= deadline) {
         skipped.push(row.id);
         return;
       }
@@ -893,6 +939,11 @@ export async function syncDueHostedDomains(env: Env, limit = 10): Promise<number
       try {
         await runClaim(env, base, { row, lease: batch.lease, probes: batch.probes });
       } catch (error) {
+        if (isRateLimited(error)) {
+          if (!throttled) console.warn(`托管域名巡检遇到 Cloudflare 限流（#${row.id}），本轮中止，剩余域名留给下一轮`);
+          throttled = true;
+          return;
+        }
         console.error(`托管域名 #${row.id} 核对失败:`, error);
       }
     });
@@ -961,7 +1012,10 @@ async function rebuildZone(
   const [ownerPending, totalPending] = quota.value.map((result) => Number((result.results?.[0] as { n: number } | undefined)?.n ?? 0));
   const overQuota = pendingQuotaError(cfg, isAdmin, ownerPending!, totalPending!);
   if (overQuota) throw overQuota;
-  if (found.status === 'rejected') throw new AppError('internal', `查询 Cloudflare 失败，请稍后重试：${errorText(found.reason)}`);
+  if (found.status === 'rejected') {
+    if (isRateLimited(found.reason)) rethrowBusy(found.reason);
+    throw new AppError('internal', `查询 Cloudflare 失败，请稍后重试：${errorText(found.reason)}`);
+  }
   zone = found.value;
   if (zone && !zoneCreatedSince(zone, missingSince)) {
     throw new AppError('conflict', '站长账户中已有同名 zone，不能接管');
@@ -971,11 +1025,12 @@ async function rebuildZone(
       zone = await createZone(creds, row.domain);
       created = true;
     } catch (error) {
-      // 结果不确定时 zone 可能已经建好：下次再点按创建时间采用
-      if (isTransientCloudflareError(error)) throw new AppError('internal', 'Cloudflare 暂时没有响应，请稍后再点「重新接入」');
+      // 结果不确定时 zone 可能已经建好：下次再点按创建时间采用；429 是明确没有执行，按限流返回
+      if (isOutcomeUnknown(error)) throw new AppError('internal', 'Cloudflare 暂时没有响应，请稍后再点「重新接入」');
       throw createZoneError(error);
     }
   }
+  const since = zone.created_on ? new Date(Math.min(now.getTime(), new Date(zone.created_on).getTime())) : now;
   const filled = await db.update(hostedDomains).set({
     zoneId: zone.id,
     nameServers: zone.name_servers ?? [],
@@ -991,8 +1046,9 @@ async function rebuildZone(
     lastError: '',
     checkedAt: now,
     syncLeaseUntil: null,
-    // 重新接入从这个 zone 起算：等待 NS 的退避、到期撤回与 expiresAt 都按它（不早于 zone 的创建时间，删除核对身份时用）
-    createdAt: zone.created_on ? new Date(Math.min(now.getTime(), new Date(zone.created_on).getTime())) : now,
+    // 重新接入从这个 zone 起算：等待 NS 的退避、到期撤回与 expiresAt 按 pendingSince，删除时核对 zone 身份按 createdAt（不早于 zone 的创建时间）
+    pendingSince: since,
+    createdAt: since,
     updatedAt: now,
   }).where(and(eq(hostedDomains.id, row.id), eq(hostedDomains.status, 'moved'), eq(hostedDomains.syncLeaseUntil, lease),
     // 查额度与回填之间可能有别的添加或重新接入：回填时按同样条件复核
@@ -1052,12 +1108,13 @@ export async function reconnectHostedDomain(env: Env, viewer: Viewer, id: number
     try {
       zone = claim.row.zoneId ? await getZone(creds, claim.row.zoneId, claim.row.domain) : null;
     } catch (error) {
+      if (isRateLimited(error)) rethrowBusy(error);
       throw new AppError('internal', `查询 Cloudflare 失败，请稍后重试：${errorText(error)}`);
     }
     if (zone) {
       // NS 可能已改回：请 Cloudflare 立即复查，再按正常流程核对一次
       await requestActivationCheck(creds, zone.id);
-      released = await syncClaimed(env, creds, claim, { ctx });
+      released = await syncClaimed(env, creds, claim, { ctx }).catch(rethrowBusy);
     } else {
       released = await rebuildZone(env, creds, claim, viewer, settings, ctx, ip);
     }
@@ -1081,22 +1138,25 @@ export async function updateHostedDomain(env: Env, viewer: Viewer, id: number, m
   return getHostedDomain(env, viewer, id);
 }
 
-/** 进入删除中：立即拒收、停止认领与发信，后台清理邮件、地址与 Cloudflare 配置 */
+/**
+ * 进入删除中：立即拒收、停止认领与发信，后台清理邮件、地址与 Cloudflare 配置。
+ * 已在删除中的重复调用幂等返回：由定时任务按退避继续，不再计全站额度、不立即重试 Cloudflare
+ */
 export async function deleteHostedDomain(env: Env, viewer: Viewer, id: number, ctx?: ExecCtx | null, ip = ''): Promise<void> {
   const { row, access } = await loadAccess(env, viewer, id);
   requireManage(access);
-  if (row.status !== 'deleting') {
-    // 普通用户按读到的归属复核，避免与并发过户交错时删掉已过户给别人的域名
-    const updated = await createDb(env).update(hostedDomains).set({ status: 'deleting', lastError: '', updatedAt: new Date() })
-      .where(and(eq(hostedDomains.id, id), notInArray(hostedDomains.status, ['deleting']),
-        access === 'admin' ? undefined : eq(hostedDomains.userId, row.userId)))
-      .returning({ id: hostedDomains.id });
-    if (updated.length) {
-      await logAdminAction(env, viewer, 'hosted_domain.delete', row.domain, `所有者 #${row.userId}，地址与邮件将永久删除`, ip);
-    } else if (access !== 'admin') {
-      throw new AppError('conflict', '域名归属已改变，请刷新后重试');
-    }
+  if (row.status === 'deleting') return;
+  // 普通用户按读到的归属复核，避免与并发过户交错时删掉已过户给别人的域名
+  const updated = await createDb(env).update(hostedDomains).set({ status: 'deleting', lastError: '', updatedAt: new Date() })
+    .where(and(eq(hostedDomains.id, id), notInArray(hostedDomains.status, ['deleting']),
+      access === 'admin' ? undefined : eq(hostedDomains.userId, row.userId)))
+    .returning({ id: hostedDomains.id });
+  if (!updated.length) {
+    if (access !== 'admin') throw new AppError('conflict', '域名归属已改变，请刷新后重试');
+    // 管理员：并发的另一次删除已进入删除中（或记录已删除），同样不重复触发
+    return;
   }
+  await logAdminAction(env, viewer, 'hosted_domain.delete', row.domain, `所有者 #${row.userId}，地址与邮件将永久删除`, ip);
   // 删除只计入全站额度、不因额度拒绝
   await runDetached(ctx, '托管域名删除', async () => {
     await recordSiteCalls(env, TEARDOWN_CF_CALLS);
@@ -1140,9 +1200,13 @@ export async function replaceHostedDomainMembers(
     // 一次最多新增 100 人，连同 status 超过 D1 的 100 个绑定参数：分批放进同一个 batch，仍是一次往返
     const db = createDb(env);
     const active = await env.db.batch(chunk(added).map((batch) => d1Statement(env,
-      db.select({ id: users.id }).from(users).where(and(inArray(users.id, batch), eq(users.status, 'active'))))));
-    const activeCount = active.reduce((total, part) => total + part.results.length, 0);
-    if (activeCount !== added.length) throw new AppError('validation_failed', '只能共享给启用中的用户');
+      db.select({ id: users.id, username: users.username }).from(users).where(and(inArray(users.id, batch), eq(users.status, 'active'))))));
+    const found = active.flatMap((part) => part.results as { username: string }[]);
+    // 系统保留用户（CI 冒烟账号）不能成为成员：它必须保持零资源，否则会卡住部署
+    if (found.some((user) => RESERVED_USERNAMES.includes(user.username))) {
+      throw new AppError('validation_failed', '系统保留用户不能作为域名成员');
+    }
+    if (found.length !== added.length) throw new AppError('validation_failed', '只能共享给启用中的用户');
   }
   const ids = JSON.stringify(unique);
   const ownerGuard = `EXISTS (SELECT 1 FROM hosted_domains WHERE id = ?1 AND user_id = ?2 AND status <> 'deleting')`;
@@ -1189,6 +1253,8 @@ export async function transferHostedDomain(
   const db = createDb(env);
   const target = await db.select().from(users).where(eq(users.id, req.userId)).get();
   if (!target) throw new AppError('not_found', '目标用户不存在');
+  // 系统保留用户（CI 冒烟账号）拥有托管域名会让部署前的冒烟账号检查失败
+  if (RESERVED_USERNAMES.includes(target.username)) throw new AppError('validation_failed', '不能过户给系统保留用户');
   if (target.status !== 'active') throw new AppError('validation_failed', '只能过户给启用中的用户');
   const resultFor = async (transferred: boolean, movedMailboxes: number): Promise<HostedDomainTransferResult> => ({
     domain: (await loadViews(env, viewer, eq(hostedDomains.id, id), 1))[0] ?? null,
@@ -1249,14 +1315,21 @@ export async function suspendHostedDomain(env: Env, viewer: Viewer, id: number, 
   return getHostedDomain(env, viewer, id);
 }
 
-/** 恢复后立即核对一次，按 Cloudflare 实际状态回到 pending / provisioning / active 等 */
+/**
+ * 恢复后立即核对一次，按 Cloudflare 实际状态回到 pending / provisioning / active 等。
+ * 还没建好 zone 的占位行回到 pending（不是可收信的状态），由核对按名称找回 zone 或到期释放占位
+ */
 export async function resumeHostedDomain(env: Env, viewer: Viewer, id: number, ip = ''): Promise<HostedDomain> {
   const { row } = await loadAccess(env, viewer, id);
-  const updated = await createDb(env).update(hostedDomains).set({ status: 'provisioning', updatedAt: new Date() })
+  const updated = await createDb(env).update(hostedDomains)
+    .set({ status: sql`CASE WHEN ${hostedDomains.zoneId} IS NULL THEN 'pending' ELSE 'provisioning' END`, updatedAt: new Date() })
     .where(and(eq(hostedDomains.id, id), eq(hostedDomains.status, 'suspended'))).returning({ id: hostedDomains.id });
   if (updated.length) {
     await logAdminAction(env, viewer, 'hosted_domain.resume', row.domain, '', ip);
-    await syncHostedDomain(env, id);
+    // 恢复已经生效；Cloudflare 限流时这次核对留给定时任务
+    await syncHostedDomain(env, id).catch((error: unknown) => {
+      if (!(error instanceof AppError && error.code === 'rate_limited')) throw error;
+    });
   }
   return getHostedDomain(env, viewer, id);
 }

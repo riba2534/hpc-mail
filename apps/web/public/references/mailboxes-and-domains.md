@@ -146,27 +146,27 @@ jq --arg domain "$HPC_NEW_DOMAIN" '
 
 | 路径（JWT `/api`；Key `/v1` 的范围见[下节](#用-api-key-接入)） | 说明 |
 |---|---|
-| `GET /hosted-domains` | 自己拥有（`role:"owner"`）与被共享（`role:"member"`）的域名；管理员全站用 `GET /admin/hosted-domains?status=&q=`（不分页时最多 1000 条，带 `limit`/`cursor` 按 id 倒序分页，规则同 `GET /mailboxes`） |
+| `GET /hosted-domains` | 自己拥有（`role:"owner"`）与被共享（`role:"member"`）的域名；管理员全站用 `GET /admin/hosted-domains?status=&q=`（不分页时返回全部，带 `limit`/`cursor` 按 id 倒序分页，规则同 `GET /mailboxes`）。两个列表都不设本站上限，与站长 Cloudflare 账户里托管的域名一致 |
 | `POST /hosted-domains` | `{domain}`，填已注册的根域名 → 201，`status:"pending"`、`nameServers` 两条、`originalNameServers`、`warnings`（如需先关闭 DNSSEC）、`expiresAt`（到期未改 NS 自动删除） |
 | `GET /hosted-domains/:id` | 进度：`status` 与 `steps:{nameServers,routing,catchAll,sending}`（各为 waiting/ready/error）、`lastError`、`checkedAt` |
-| `POST /hosted-domains/:id/check` | 所有者或管理员：请 Cloudflare 立即复查 NS 并推进开通，15 秒内重复调用直接返回当前状态；每人每分钟最多 10 次（被节流、无权限的也计），超出或全站 Cloudflare 额度用完返回 429；真正触发复查时计 4 次全站额度，托管功能关闭或站点缺少 Cloudflare 凭据时不计 |
-| `POST /hosted-domains/:id/reconnect` | 所有者或管理员，只用于 `status:"moved"`（其他状态 409）：zone 还在时请 Cloudflare 复查 NS 并核对一次（NS 改回后恢复）；Cloudflare 已删除 zone（NS 改走约 7 天后）时新建 zone，域名回到 `pending` 并返回新的 `nameServers`，地址、历史邮件、成员保留。重建与添加一样占等待生效额度：所有者的 `maxPendingPerUser` 已满时 403（管理员代为操作不受个人额度限制），全站 `maxPendingTotal` 已满时 429，都不会调用 Cloudflare；`expiresAt` 从重建起按 `pendingDays` 计，到期仍未改 NS 时删除新 zone、回到 `moved`（地址与历史保留），可以再次重新接入。站长账户里有别处建的同名 zone 时 409。与添加共用每人每分钟 5 次 |
+| `POST /hosted-domains/:id/check` | 所有者或管理员：请 Cloudflare 立即复查 NS 并推进开通，15 秒内重复调用直接返回当前状态；每人每分钟最多 10 次（被节流、无权限的也计），超出或全站 Cloudflare 额度用完返回 429；真正触发复查时计 4 次全站额度，托管功能关闭或站点缺少 Cloudflare 凭据时不计；Cloudflare 接口限流时返回 429 `rate_limited`（这次没有核对，状态与 `checkedAt` 不变），稍后再试 |
+| `POST /hosted-domains/:id/reconnect` | 所有者或管理员，只用于 `status:"moved"`（其他状态 409）：zone 还在时请 Cloudflare 复查 NS 并核对一次（NS 改回后恢复）；Cloudflare 已删除 zone（NS 改走约 7 天后）时新建 zone，域名回到 `pending` 并返回新的 `nameServers`，地址、历史邮件、成员保留。重建与添加一样占等待生效额度：所有者的 `maxPendingPerUser` 已满时 403（管理员代为操作不受个人额度限制），全站 `maxPendingTotal` 已满时 429，都不会调用 Cloudflare；`expiresAt` 从重建起按 `pendingDays` 计，到期仍未改 NS 时删除新 zone、回到 `moved`（地址与历史保留），可以再次重新接入。站长账户里有别处建的同名 zone 时 409；Cloudflare 接口限流时 429 `rate_limited`。与添加共用每人每分钟 5 次 |
 | `PUT /hosted-domains/:id` | `{memberLimit}`：每位成员在该域最多认领数，0 不限 |
-| `GET` / `PUT /hosted-domains/:id/members` | 成员名单；PUT `{userIds,expectedOwnerId}` 整体替换（已禁用的现有成员可保留，新增的须为启用中的用户），选人用 `GET /mailboxes/share-users` |
+| `GET` / `PUT /hosted-domains/:id/members` | 成员名单；PUT `{userIds,expectedOwnerId}` 整体替换（已禁用的现有成员可保留，新增的须为启用中的用户，系统保留用户 400），选人用 `GET /mailboxes/share-users` |
 | `DELETE /hosted-domains/:id/members/:userId` | 移除成员；成员传自己的 id 即退出共享。已认领的地址保留 |
-| `POST /hosted-domains/:id/transfer` | `{userId,expectedOwnerId,includeMailboxes}`；`includeMailboxes:true` 连同原所有者在该域的地址与全部历史一起过户。调用者过户后失去权限时返回 `domain:null` |
-| `DELETE /hosted-domains/:id` | 不可逆：立即拒收，随后永久删除该域全部邮件、释放全部地址并删除 zone。先在注册商把 NS 改回 `originalNameServers`：改回之前其他用户无法在本站添加这个域名（见下文添加限制） |
+| `POST /hosted-domains/:id/transfer` | `{userId,expectedOwnerId,includeMailboxes}`；`includeMailboxes:true` 连同原所有者在该域的地址与全部历史一起过户。目标须为启用中的用户，系统保留用户 400。调用者过户后失去权限时返回 `domain:null` |
+| `DELETE /hosted-domains/:id` | 不可逆：立即拒收，随后永久删除该域全部邮件、释放全部地址并删除 zone。先在注册商把 NS 改回 `originalNameServers`：改回之前其他用户无法在本站添加这个域名（见下文添加限制）。已在删除中（`deleting`）时重复调用直接成功，由定时任务按退避继续清理，不再计额度 |
 | `/hosted-domains/:id/dns-records…` | 所有者或管理员管理 DNS 解析，见 [托管域名的 DNS 解析](#托管域名的-dns-解析) |
 
-状态：`pending` 等待改 NS → NS 生效后系统自动开通收件与发信（`provisioning`）→ `active`。`error` 为开通或巡检未通过（自动重试），`moved` 为 NS 已不再指向本站，`suspended` 为管理员暂停（拒收、禁止发信与新认领），`deleting` 为删除中。定时任务约每 5 分钟推进一次；等待 NS 的域名添加后 1 小时内约每 4 分钟查一次，1 天内约每 15 分钟，之后约每小时（用户说改好后调 `check`）。
+状态：`pending` 等待改 NS → NS 生效后系统自动开通收件与发信（`provisioning`）→ `active`。`error` 为开通或巡检未通过（自动重试），`moved` 为 NS 已不再指向本站，`suspended` 为管理员暂停（拒收、禁止发信与新认领），`deleting` 为删除中。定时任务约每 5 分钟推进一次；等待 NS 的域名从进入等待（添加或重新接入）起 1 小时内约每 4 分钟查一次，1 天内约每 15 分钟，之后约每小时（用户说改好后调 `check`）。曾生效的域名若 Cloudflare 把 zone 判回等待，`expiresAt` 与到期撤回也从回到等待时起算，不按最初的添加时间。巡检遇到 Cloudflare 接口限流时本轮中止，剩下的域名下一轮再查。
 
 - `moved`：转入时按所有者的个人通知偏好（飞书、PushDeer）提醒一次。期间拒收；zone 仍在时约每 30 分钟复查，NS 改回后自动恢复；Cloudflare 通常在 NS 改走约 7 天后删除 zone，之后用 `POST /hosted-domains/:id/reconnect` 重新接入，地址与历史保留。
-- 曾生效的域名在 Cloudflare 里查不到 zone 时，先转为 `error`（照常收信）并在 `lastError` 说明，间隔 25 分钟以上复核仍查不到才转为 `moved`（`steps.nameServers` 为 error）；判定前会确认站点凭据仍能看到其他 zone，凭据权限变窄时不会误判。
+- 曾生效的域名在 Cloudflare 里查不到 zone 时，先转为 `error`（照常收信）并在 `lastError` 说明，间隔 25 分钟以上复核仍查不到才转为 `moved`（`steps.nameServers` 为 error）；已是 `moved` 的域名首次查不到 zone 时同样约 30 分钟后复核。判定前会确认站点凭据仍能看到其他 zone，凭据权限变窄时不会误判。
 
 - 权限：所有者与管理员可查看进度、管理成员、过户、删除；管理员还能在任何人的托管域名下认领地址，并像其他邮箱一样用 `/admin/mailboxes/:id/transfer`、`/admin/mailbox-shares` 过户或共享其中的地址（含自动认领给所有者的地址）；成员只能在该域认领地址（受 `memberLimit` 与系统保留前缀约束），看不到域名设置，也看不到他人地址的邮件；其他用户看到 404。管理员额外可用 `POST /admin/hosted-domains/:id/suspend|resume`。
 - 收件：已生效域名上**未认领地址的来信自动认领给域名所有者**，直接出现在所有者收件箱并按其个人偏好通知；自动认领默认不限数量（`hosted_domains.autoClaimLimit` 为 0），管理员设了正数上限时，域内地址达到上限后未认领新地址的来信拒收；暂停或删除中的域名拒收。释放托管域名下的地址且保留历史时，下一封来信会把该地址连同历史邮件自动认领给域名所有者；不想留给所有者就用 `deleteHistory=1` 释放。
 - 认领与发信：托管域名的地址不占全站每人认领上限；所有者不受保留前缀限制。从托管域名发信要求 `steps.sending` 为 ready，否则返回 400。发信就绪后所有者可用本域**任意前缀**发信（`/identities` 的 `domains` 里 `kind:"hosted"`），未认领的地址发出时自动认领给所有者；成员只能用自己认领的地址，见[发件身份](#发件身份)。
-- 添加限制：普通用户受 `hosted_domains.maxPerUser` 与同时等待生效数限制；系统域名、本站已有历史地址或邮件的域名、站长 Cloudflare 账户里已存在的 zone 一律 409；子域名或未注册域名 400。托管域名删除或到期删除后，本站保留前所有者与分配过的 NS 90 天；普通用户添加前会查该域名在注册局的公开 NS 委派（RDAP，查不到再用 DNS）：仍指向本站分配过的 NS 时返回 409 `conflict`（防止前所有者没改回 NS 时被他人接管来信），先在注册商把 NS 改到其他服务商再添加；委派暂时查不到、而该域名 90 天内由他人托管过时也是 409，稍后重试。前所有者重新添加与管理员不受此限。添加每人每分钟最多 5 次（包括被 Cloudflare 拒绝的，管理员也计）；添加、检测、重新接入与删除占用的全站 Cloudflare 调用额度见下文 [DNS 解析](#托管域名的-dns-解析)的「上限与限流」。删除前会核对 zone 的名称与创建时间，与记录不符或是系统域名时不删并在 `lastError` 说明。超出任一限制或 Cloudflare 限流都返回 429 `rate_limited`，稍后重试，不要循环提交。
+- 添加限制：普通用户受 `hosted_domains.maxPerUser` 与同时等待生效数限制；系统域名、本站已有历史地址或邮件的域名、站长 Cloudflare 账户里已存在的 zone 一律 409；子域名或未注册域名 400。托管域名删除或到期删除后，本站保留前所有者与分配过的 NS 90 天；普通用户添加前会查该域名在注册局的公开 NS 委派（RDAP，查不到再用 DNS）：仍指向本站分配过的 NS 时返回 409 `conflict`（防止前所有者没改回 NS 时被他人接管来信），先在注册商把 NS 改到其他服务商再添加；委派暂时查不到（含查到的 NS 列表为空）、而该域名 90 天内由他人托管过时也是 409，稍后重试。前所有者重新添加与管理员不受此限。添加每人每分钟最多 5 次（包括被 Cloudflare 拒绝的，管理员也计）；添加、检测、重新接入与删除占用的全站 Cloudflare 调用额度见下文 [DNS 解析](#托管域名的-dns-解析)的「上限与限流」。删除前会核对 zone 的名称与创建时间，与记录不符或是系统域名时不删并在 `lastError` 说明。超出任一限制或 Cloudflare 限流都返回 429 `rate_limited`，稍后重试，不要循环提交。
 
 ### 用 API Key 接入
 
@@ -242,7 +242,7 @@ done
 ```
 
 - 受保护的记录：根域 MX、根域 SPF（`v=spf1` 开头的 TXT）、`_dmarc`、`_domainkey` 及其子域、`cf-bounce` 及其子域上的任何记录，以及根域 CNAME（与收件需要的 MX、TXT 不能共存，改用 A/AAAA）。新增或改成这些都会在写入 Cloudflare 之前返回 400；其他名称上的 SPF、MX（如 `mail` 子域）不受限制。
-- 权限与状态：所有者与管理员可用，成员 403，其他用户 404。等待改 NS（`pending`）时也能读写，便于先补好网站记录；`suspended` 时所有者只读，管理员仍可修改；`deleting` 或 zone 还在创建中返回 409。只要求本站配置了 Cloudflare 凭据，不受管理员托管开关影响；未配置时 403。
-- 上限与限流：每个域名最多 100 条非邮箱记录（只读记录也计入），达到后新增返回 403；四个接口共用每人每分钟 30 次（管理员同样计数）。所有域名共用站长的 Cloudflare Token，用户操作全站合计每分钟最多 150 次 Cloudflare 调用，由 DNS 解析与托管域名的添加（占位 2 次，额度不足直接 429；开通前的后台预配置再计 5 次）、立即检测（4 次）、重新接入（6 次，新建 zone 后另计后台预配置 5 次）、删除（3 次：撤发信接入、核对 zone 身份、删 zone，只计数不拒绝）共用：解析列表计 1 次，新增、修改、删除各计 2 次，只计能真正调用 Cloudflare 的请求（超出个人限额、无权访问、删除中或创建中的不计）。任一超出返回 429，稍后重试。
+- 权限与状态：所有者与管理员可用，成员 403，其他用户 404。等待改 NS（`pending`）时也能读写，便于先补好网站记录；`suspended` 时所有者只读，管理员仍可修改；`deleting`、zone 还在创建中，或 Cloudflare 中的 zone 已确认被删除（迁走后被删除或撤回了重新接入，需先重新接入）时返回 409，后者不调用 Cloudflare。只要求本站配置了 Cloudflare 凭据，不受管理员托管开关影响；未配置时 403。
+- 上限与限流：每个域名最多 100 条非邮箱记录（只读记录也计入），达到后新增返回 403；四个接口共用每人每分钟 30 次（管理员同样计数）。所有域名共用站长的 Cloudflare Token，用户操作全站合计每分钟最多 150 次 Cloudflare 调用，由 DNS 解析与托管域名的添加（占位 2 次，额度不足直接 429；开通前的后台预配置再计 5 次）、立即检测（4 次）、重新接入（6 次，新建 zone 后另计后台预配置 5 次）、删除（3 次：撤发信接入、核对 zone 身份、删 zone，只计数不拒绝；已在删除中的重复调用不计）共用：解析列表计 1 次，新增、修改、删除各计 2 次，只计能真正调用 Cloudflare 的请求（超出个人限额、无权访问、删除中、创建中或 zone 已确认被删除的不计）。任一超出返回 429，稍后重试。
 - 常见错误：请求体不合法、修改类型、与邮箱冲突、Cloudflare 拒绝记录值返回 400，message 为具体原因；修改或删除 `mail`/`readonly` 记录返回 403，message 为 `lockedReason`；记录不存在或 `recordId` 格式不对返回 404；同名下已有相同或不能共存的记录返回 409；Cloudflare 中的 zone 已不可用返回 409，需联系管理员；Cloudflare 繁忙返回 429；超时、5xx 或响应读不出来返回 500「Cloudflare 没有返回明确结果，请刷新列表确认是否已生效」，写操作可能已经生效，先重新列出记录再决定是否重试。
 

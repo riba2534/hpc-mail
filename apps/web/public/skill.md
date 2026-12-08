@@ -133,7 +133,7 @@ hpc "/hosted-domains/$HD_ID/check" -X POST | jq '.data | {status,steps}'   # 用
 hpc "/hosted-domains/$HD_ID" | jq '.data | {status,steps,lastError}'      # 之后每隔几分钟查一次进度
 ```
 
-检查：201 返回 `status:"pending"`。请用户在注册商把 NS 换成 `nameServers` 里的两条，`warnings` 提示 DNSSEC 时先关闭，并在 `expiresAt` 前改好，过期未改自动删除。原 DNS 记录不会迁移，网站、域名验证等记录用 `POST /hosted-domains/:id/dns-records` 补建，最好在改 NS 之前。NS 生效要几分钟到 48 小时，定时任务约每 5 分钟推进一次：用户说改好后调一次 `check`，之后每隔几分钟低频轮询 `GET /hosted-domains/:id`，不要紧循环。`status:"active"` 时收发都已开通（`steps.sending:"ready"`）：该域出现在 `GET /domains`，按配方⑤认领地址、按配方②发信；来信到未认领地址会自动认领给所有者。功能未开启返回 403；限流与 Key 的范围见[用 API Key 接入](references/mailboxes-and-domains.md#用-api-key-接入)。
+检查：201 返回 `status:"pending"`。请用户在注册商把 NS 换成 `nameServers` 里的两条，`warnings` 提示 DNSSEC 时先关闭，并在 `expiresAt` 前改好，过期未改自动删除。原 DNS 记录不会迁移，网站、域名验证等记录用 `POST /hosted-domains/:id/dns-records` 补建，最好在改 NS 之前。NS 生效要几分钟到 48 小时，定时任务约每 5 分钟推进一次：用户说改好后调一次 `check`（返回 429 `rate_limited` 时是本站或 Cloudflare 限流，这次没有检测，约一分钟后再调），之后每隔几分钟低频轮询 `GET /hosted-domains/:id`，不要紧循环。`status:"active"` 时收发都已开通（`steps.sending:"ready"`）：该域出现在 `GET /domains`，按配方⑤认领地址、按配方②发信；来信到未认领地址会自动认领给所有者。功能未开启返回 403；限流与 Key 的范围见[用 API Key 接入](references/mailboxes-and-domains.md#用-api-key-接入)。
 
 ## 身份与权限模型
 
