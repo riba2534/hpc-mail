@@ -193,7 +193,7 @@ describe('取消', () => {
     expect((await task(id)).state).toBe('cancelled');
   });
 
-  it('不可中断段里 Routing 返回 2008 写回待确认时已请求取消：定时任务照常收尾并保留 MX 告警', async () => {
+  it('不可中断段里 Routing 返回 2008 时已请求取消：同轮收尾取消并保留 MX 告警，不再转入待确认', async () => {
     const f = await resetSystemDomains();
     const domain = f.domain('race');
     cf = fakeCloudflare({ zones: [{ name: domain, records: [{ type: 'MX', name: domain, content: 'mx1.other.example', priority: 10 }] }] });
@@ -205,9 +205,8 @@ describe('取消', () => {
       cf!.record(zone, { type: 'MX', name: domain, content: 'mx.sneaky.example', priority: 5 });
     });
     const created = await data<SystemDomainOnboarding>(await onboardExisting(admin, zone.id), 201);
-    expect(await task(created.id)).toMatchObject({ state: 'needs_confirmation', errorCode: 'mx_conflict', cancelRequested: true });
-    expect(await syncDueOnboarding(runtime)).toBe(1);
-    expect(await task(created.id)).toMatchObject({ state: 'cancelled', errorCode: 'mx_removed_routing_pending' });
+    expect(await task(created.id)).toMatchObject({ state: 'cancelled', errorCode: 'mx_removed_routing_pending', cancelRequested: true });
+    expect(await syncDueOnboarding(runtime)).toBe(0);
   });
 
   it('本任务新建、从未激活的 zone：勾选删除时取消删除 zone 并审计，不勾选保留；取消时已激活则保留', async () => {
@@ -337,6 +336,57 @@ describe('移除、重新接入与收件', () => {
     await syncDueOnboarding(runtime);
     expect((await task(system.id)).state).toBe('completed');
     expect(cf.writesTo(hostedZone)).toHaveLength(hostedWrites);
+  });
+});
+
+describe('状态机', () => {
+  it('写入途中根域又出现第三方 MX（Routing 返回 2008）：按最新预检写回待确认，界面有可确认的项，确认后完成', async () => {
+    const f = await resetSystemDomains();
+    const domain = f.domain('drift');
+    cf = fakeCloudflare({ zones: [{ name: domain }] });
+    const zone = cf.zoneByName(domain)!;
+    const admin = await actor('lc-admin');
+    cf.onCall({ method: 'POST', path: /\/email\/routing\/dns$/ }, () => {
+      cf!.record(zone, { type: 'MX', name: domain, content: 'mx.sneaky.example', priority: 5 });
+    });
+    const created = await data<SystemDomainOnboarding>(await onboardExisting(admin, zone.id), 201);
+    expect(created.precheck!.requiredAcks).not.toContain('mx.delete');
+    const pending = await task(created.id);
+    expect(pending).toMatchObject({ state: 'needs_confirmation', errorCode: 'mx_conflict', nextCheckAt: null });
+    expect(pending.lastError).toContain('根域又出现了其他邮件服务的 MX');
+    // 快照是写入之后重新预检的：新出现的 MX 在需确认项里，「确认并继续」有内容可确认
+    expect(pending.precheck!.requiredAcks).toContain('mx.delete');
+    expect(pending.precheck!.checks.some((item) => item.ack === 'mx.delete' && item.severity === 'confirm')).toBe(true);
+
+    await data<SystemDomainOnboarding>(await call('POST', `${BASE}/onboardings/${created.id}/confirm`, admin.jwt,
+      { fingerprint: pending.precheck!.fingerprint, accept: pending.precheck!.requiredAcks }));
+    expect((await task(created.id)).state).toBe('completed');
+    expect(cf.recordsOf(zone, domain, 'MX').map((r) => r.content)).not.toContain('mx.sneaky.example');
+  });
+
+  it('配置超时转入 blocked 后，30 分钟复检仍未就绪直接回到 blocked，不再重新计 30 分钟、每 5 分钟重试', async () => {
+    const f = await resetSystemDomains();
+    const domain = f.domain('slow');
+    // 发信子域已接入但 DNS 一直补不上（补写返回 404）：每次写入后都是「有进展、未就绪」
+    cf = fakeCloudflare({ zones: [{ name: domain, sending: {}, records: [{ type: 'TXT', name: `_dmarc.${domain}`, content: '"v=DMARC1; p=none"' }] }] });
+    cf.fail({ method: 'POST', path: /\/email\/sending\/subdomains\/[^/]+\/dns$/, status: 404, times: 10 });
+    const zone = cf.zoneByName(domain)!;
+    const admin = await actor('lc-admin');
+    const id = await insertTask({ domain, createdBy: admin.id, state: 'configuring', zoneId: zone.id, zoneStatus: 'active' });
+    const age = (ms: number) => env.db.prepare('UPDATE system_domain_onboarding SET state_changed_at = ? WHERE id = ?').bind(Date.now() - ms, id).run();
+    await age(31 * 60_000);
+    expect(await syncDueOnboarding(runtime)).toBe(1);
+    const blocked = await task(id);
+    expect(blocked).toMatchObject({ state: 'blocked', errorCode: 'provision_timeout' });
+    expect(Date.parse(blocked.nextCheckAt!)).toBeGreaterThan(Date.now() + 25 * 60_000);
+
+    // 30 分钟后到期复检：仍未就绪，直接回到 blocked 并再等 30 分钟
+    await age(31 * 60_000);
+    await makeDue(id);
+    expect(await syncDueOnboarding(runtime)).toBe(1);
+    const again = await task(id);
+    expect(again).toMatchObject({ state: 'blocked', errorCode: 'provision_timeout' });
+    expect(Date.parse(again.nextCheckAt!)).toBeGreaterThan(Date.now() + 25 * 60_000);
   });
 });
 

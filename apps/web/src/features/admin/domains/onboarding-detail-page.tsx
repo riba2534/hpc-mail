@@ -141,6 +141,8 @@ export function OnboardingDetailPage() {
 
   const active = !TERMINAL.has(task.state);
   const confirmItems = task.precheck?.checks.filter((item) => item.severity === 'confirm' || item.severity === 'blocker') ?? [];
+  // 待确认却没有可确认的项（快照缺失或陈旧）时仍给出「立即检测」，重新预检后会刷新需确认项
+  const canCheck = active && (task.state !== 'needs_confirmation' || confirmItems.length === 0);
   return (
     <div className="mx-auto flex max-w-2xl flex-col gap-5">
       {back}
@@ -183,7 +185,7 @@ export function OnboardingDetailPage() {
 
       <Section
         title="接入进度"
-        actions={active && task.state !== 'needs_confirmation' ? (
+        actions={canCheck ? (
           <Button size="sm" variant="secondary" loading={check.isPending} onClick={() => check.mutate()}>
             <RefreshCw className="size-4" />
             立即检测
