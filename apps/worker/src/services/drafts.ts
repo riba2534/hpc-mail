@@ -518,14 +518,18 @@ export async function updateDraft(
     throw error;
   }
   if (!updated) {
-    await discardPrepared(env, actor.userId, prepared);
-    const latest = await db.select({ status: drafts.status, version: drafts.version }).from(drafts).where(eq(drafts.id, id)).get();
-    if (!latest) throw notFound();
-    if (latest.version === row.version && EDITABLE.includes(latest.status)) {
-      // 版本与状态都没变：是附件不可用，按同一核对抛出具体的附件错误
-      await usableTokenBytes(env, actor.userId, prepared.content.attachmentTokens, id);
+    // 先诊断再丢弃本次新转存的附件：丢弃之后再核对，报出的会是调用方从没见过的新 token，掩盖真正被占用的那个
+    try {
+      const latest = await db.select({ status: drafts.status, version: drafts.version }).from(drafts).where(eq(drafts.id, id)).get();
+      if (!latest) throw notFound();
+      if (latest.version === row.version && EDITABLE.includes(latest.status)) {
+        // 版本与状态都没变：是附件不可用，按同一核对抛出具体的附件错误
+        await usableTokenBytes(env, actor.userId, prepared.content.attachmentTokens, id);
+      }
+      throw stateConflict(latest, conflictMessage(latest, '修改'));
+    } finally {
+      await discardPrepared(env, actor.userId, prepared);
     }
-    throw stateConflict(latest, conflictMessage(latest, '修改'));
   }
   return getDraft(env, owner, id);
 }
