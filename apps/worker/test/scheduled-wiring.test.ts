@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FORWARD_RELAY_SCOPE, FORWARD_RELAY_USER_SCOPE } from '../src/services/forwarding.js';
 import { bumpCounter, dayWindow, minuteWindow, readCounter } from '../src/services/rate-counter.js';
 import { runScheduled } from '../src/services/scheduled.js';
+import { updateSettings } from '../src/services/setting.js';
 import { processStorageCleanup } from '../src/services/storage-cleanup.js';
 import { cfWindow, clearZoneCatalogCache, SYSTEM_DOMAIN_CF_SCOPE } from '../src/services/zone-catalog.js';
 import { cfRuntime, fakeCloudflare } from './support/fake-cloudflare.js';
@@ -87,5 +88,24 @@ describe('系统域名接入的定时步骤', () => {
     await runScheduled(env, true);
     expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', old)).count).toBe(0);
     expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow())).count).toBe(current);
+  });
+
+  it('每日维护只读巡检系统域名：漂移记 system_domain.drift，不写 Cloudflare；5 分钟任务不巡检', async () => {
+    await updateSettings(env, { domains: { list: [{ domain: 'wiring-drift.test', public: false, perUserLimit: 0 }] } });
+    const cf = fakeCloudflare({ zones: [{ name: 'wiring-drift.test', status: 'pending' }] });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const drifts = () => errors.mock.calls.filter(([line]) => typeof line === 'string' && line.includes('"system_domain.drift"'));
+    try {
+      await runScheduled(cfRuntime(env), false);
+      expect(drifts()).toEqual([]);
+      await runScheduled(cfRuntime(env), true);
+      expect(drifts().map(([line]) => JSON.parse(line as string))).toMatchObject([{
+        domain: 'wiring-drift.test', drifts: [{ check: 'zone', expected: 'active', actual: 'pending' }],
+      }]);
+      expect(cf.writes()).toEqual([]);
+    } finally {
+      errors.mockRestore();
+      await updateSettings(env, { domains: { list: [] } });
+    }
   });
 });

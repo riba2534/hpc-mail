@@ -154,6 +154,21 @@ describe('新建 zone', () => {
     expect((await task(id)).dnssec).toBe('off');
   });
 
+  it('手动检测时 NS 复查被 Cloudflare 限流：按限流退避，任务仍在等待 NS，不标失败', async () => {
+    const f = await resetSystemDomains();
+    const domain = f.domain();
+    cf = fakeCloudflare();
+    const admin = await actor('ns-admin');
+    const created = await data<SystemDomainOnboarding>(await onboardNewZone(admin, domain), 201);
+    await makeDue(created.id);
+    cf.fail({ method: 'PUT', path: /\/activation_check$/, status: 429, retryAfter: 120 });
+    const checked = await data<SystemDomainOnboarding>(await call('POST', `${BASE}/onboardings/${created.id}/check`, admin.jwt));
+    expect(checked).toMatchObject({ state: 'awaiting_ns', errorCode: 'cf_transient' });
+    expect(Date.parse(checked.nextCheckAt!)).toBeGreaterThan(Date.now());
+    const backoff = await env.db.prepare(`SELECT json_extract(value, '$.until') AS until FROM settings WHERE key = 'cf_backoff'`).first<{ until: number }>();
+    expect(backoff!.until).toBeGreaterThan(Date.now() + 250_000);
+  });
+
   it('手动检测：等待 NS 时请 Cloudflare 立即复查，15 秒内重复返回当前视图', async () => {
     const f = await resetSystemDomains();
     const domain = f.domain();

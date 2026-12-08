@@ -300,6 +300,8 @@ interface Run {
   activationCheck: boolean;
   /** 请求内刚做完的预检（创建、确认），处理时直接使用，不重复读取 */
   prepared?: Evaluation;
+  /** 写入途中发现远端出现新的需确认项：下一步重新预检，这里是转入待确认时保留的原因 */
+  reason?: { code: string; message: string };
   /** 写入前的心跳发现已请求取消 */
   cancelSeen: boolean;
 }
@@ -335,14 +337,14 @@ const credsOf = (run: Run): CloudflareCredentials => {
 
 /**
  * 带租约写回（fencing）：keep=true 续租继续处理，否则释放租约。租约已丢失时返回 false，调用方必须停止。
- * 状态变化时一并更新 state_changed_at。
+ * 状态变化时一并更新 state_changed_at（fields 显式给出时以它为准）。
  */
 async function save(run: Run, fields: OnboardingFields, keep = false): Promise<boolean> {
   const now = new Date();
   const row = await createDb(run.env).update(systemDomainOnboarding).set({
     ...fields,
     updatedAt: now,
-    ...(fields.state && fields.state !== run.row.state ? { stateChangedAt: now } : {}),
+    ...(fields.state && fields.state !== run.row.state && fields.stateChangedAt === undefined ? { stateChangedAt: now } : {}),
     ...(keep ? { leaseUntil: new Date(now.getTime() + LEASE_MS) } : { leaseToken: null, leaseUntil: null }),
   }).where(and(eq(systemDomainOnboarding.id, run.id), eq(systemDomainOnboarding.leaseToken, run.token))).returning().get();
   if (!row) return false;
@@ -514,8 +516,11 @@ const BLOCKER_CODES: Partial<Record<string, string>> = { occupancy: 'occupied', 
 const idleUnlessCancelled = (): SQL =>
   sql`CASE WHEN ${systemDomainOnboarding.cancelRequestedAt} IS NOT NULL THEN ${Date.now()} ELSE NULL END`;
 
-/** 写前门禁的结论写回：blocked / needs_confirmation 释放租约；finalizing / configuring 续租 */
-async function decide(run: Run, ev: Evaluation): Promise<SystemDomainOnboardingState | null> {
+/**
+ * 写前门禁的结论写回：blocked / needs_confirmation 释放租约；finalizing / configuring 续租。
+ * reason：写入途中发现的需确认原因（转入待确认时保留在 errorCode / lastError 里）
+ */
+async function decide(run: Run, ev: Evaluation, reason?: Run['reason']): Promise<SystemDomainOnboardingState | null> {
   const { row } = run;
   const gate = gatePlan({ checks: ev.precheck.checks, observed: ev.snapshot.observed }, row.accepted);
   const base = evaluationFields(ev, row);
@@ -528,24 +533,30 @@ async function decide(run: Run, ev: Evaluation): Promise<SystemDomainOnboardingS
     return null;
   }
   if (gate.unconfirmed.length) {
+    const ask = `需要确认 ${gate.unconfirmed.length} 项变更`;
     await save(run, {
-      ...base, state: 'needs_confirmation', attempts: 0, errorCode: 'needs_confirmation',
-      lastError: `需要确认 ${gate.unconfirmed.length} 项变更`, nextCheckAt: idleUnlessCancelled(),
+      ...base, state: 'needs_confirmation', attempts: 0, errorCode: reason?.code || 'needs_confirmation',
+      lastError: reason?.message ? `${reason.message}（${ask}）` : ask, nextCheckAt: idleUnlessCancelled(),
     });
     return null;
   }
   const state = ev.plan?.ready ? 'finalizing' : 'configuring';
+  // 配置超时转入的 blocked 复检后回到配置：不重新计 30 分钟（沿用转入 blocked 的时间），仍未就绪时直接回到 blocked、30 分钟后再检
+  const resumed = state === 'configuring' && row.state === 'blocked' && row.errorCode === 'provision_timeout'
+    ? { stateChangedAt: row.stateChangedAt } : {};
   // 进入写入或完成前把 next_check_at 设为现在：这次处理被截断时，租约过期后由定时任务接手（之后的写回会改成合适的时间）
-  const ok = await save(run, { ...base, state, errorCode: '', lastError: '', nextCheckAt: new Date() }, true);
+  const ok = await save(run, { ...base, ...resumed, state, errorCode: '', lastError: '', nextCheckAt: new Date() }, true);
   return ok ? state : null;
 }
 
 /** blocked / needs_confirmation / configuring：重新预检、门禁，然后写入或完成 */
 async function evaluate(run: Run, known?: CfZone): Promise<Step> {
   const ev = run.prepared ?? (await inspectFresh(run, known));
+  const { reason } = run;
   run.prepared = undefined;
+  run.reason = undefined;
   if (!ev) return 'stop';
-  const state = await decide(run, ev);
+  const state = await decide(run, ev, reason);
   if (state === 'finalizing') return finalize(run);
   if (state === 'configuring') return apply(run, ev);
   return 'stop';
@@ -591,8 +602,11 @@ async function apply(run: Run, ev: Evaluation): Promise<Step> {
       }
       return 'stop';
     case 'needs_confirmation':
-      await save(run, { ...fields, state: 'needs_confirmation', errorCode: result.errorCode, lastError: result.error, nextCheckAt: idleUnlessCancelled() });
-      return 'stop';
+      // 远端出现了新的需确认项，而任务上的预检快照是写入前的（界面的「确认并继续」只看快照里的需确认项）：
+      // 写回写入结果后下一步重新预检，由 decide 按最新快照转入待确认、阻断，或在无需确认时继续写入
+      if (!(await save(run, { ...fields, errorCode: result.errorCode, lastError: result.error, nextCheckAt: new Date() }, true))) return 'stop';
+      run.reason = { code: result.errorCode, message: result.error };
+      return 'continue';
     case 'blocked':
       await save(run, {
         ...fields, state: 'blocked', errorCode: result.errorCode, lastError: result.error, attempts: 0,

@@ -82,6 +82,8 @@ export interface FakeFailure {
   method?: string;
   /** 匹配去掉 /client/v4 前缀后的路径（不含查询串） */
   path: RegExp;
+  /** 另要求查询串里这些参数相等（例如只让列表的第 2 页失败） */
+  query?: Record<string, string>;
   /**
    * status：直接返回 status/code，不改状态；throw：请求未发出（超时，CloudflareApiError status 0）；
    * apply-then-throw：远端已生效但响应丢失；unreadable：远端已生效、返回 200 但响应体不是 JSON
@@ -238,8 +240,10 @@ export function fakeCloudflare(opts: FakeOptions = {}) {
     const match = path.match(/^\/zones\/([^/]+)(\/.*)?$/);
     const zone = match ? zones.get(match[1]!) : undefined;
     if (!match) return fail(400, 9999, `unexpected ${method} ${path}`);
-    if (!zone || !zone.visible || zone.account !== FAKE_ACCOUNT) return fail(403, 9109, 'Invalid zone identifier');
     const rest = match[2] ?? '';
+    // Token 同时能看到其他账户的 zone 时，按 ID 读得到它本身（account 为那个账户），其余接口仍按无权处理
+    if (zone && zone.visible && zone.account !== FAKE_ACCOUNT && rest === '' && method === 'GET') return ok(zoneView(zone));
+    if (!zone || !zone.visible || zone.account !== FAKE_ACCOUNT) return fail(403, 9109, 'Invalid zone identifier');
     if (rest === '' && method === 'GET') return ok(zoneView(zone));
     if (rest === '' && method === 'DELETE') { zones.delete(zone.id); return ok({ id: zone.id }); }
     if (rest === '/activation_check' && method === 'PUT') return ok({ id: zone.id });
@@ -380,7 +384,8 @@ export function fakeCloudflare(opts: FakeOptions = {}) {
         await hook.run();
       }
     }
-    const failure = failures.find((f) => f.left > 0 && (!f.method || f.method === method) && f.path.test(path));
+    const failure = failures.find((f) => f.left > 0 && (!f.method || f.method === method) && f.path.test(path)
+      && Object.entries(f.query ?? {}).every(([key, value]) => url.searchParams.get(key) === value));
     if (failure) {
       failure.left -= 1;
       const mode = failure.mode ?? 'status';

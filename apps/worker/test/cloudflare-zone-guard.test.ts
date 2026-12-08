@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createZone, deleteZone, getZone, type CloudflareCredentials } from '../src/services/cloudflare.js';
+import { createZone, deleteZone, getZone, requestActivationCheck, type CloudflareCredentials } from '../src/services/cloudflare.js';
 
 const creds: CloudflareCredentials = { token: 'test-token', accountId: 'acct-test', workerName: 'hpc-cloud-mail' };
 
@@ -104,5 +104,22 @@ describe('Cloudflare 请求超时', () => {
     expect(timeout).toHaveBeenLastCalledWith(30_000);
     await getZone(creds, 'z6', 'new.example');
     expect(timeout).toHaveBeenLastCalledWith(10_000);
+  });
+});
+
+describe('请 Cloudflare 复查 NS', () => {
+  const respond = (status: number, code: number) => vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+    success: status < 400, errors: status < 400 ? [] : [{ code, message: 'x' }], result: status < 400 ? { id: 'z7' } : null,
+  }), { status })));
+
+  it('接口限流（429）原样抛出；单个 zone 复查过于频繁的冷却（1224）与其他失败照常忽略', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    respond(429, 971);
+    await expect(requestActivationCheck(creds, 'z7')).rejects.toMatchObject({ status: 429 });
+    for (const [status, code] of [[429, 1224], [400, 1224], [500, 0], [403, 10000], [200, 0]] as const) {
+      respond(status, code);
+      await expect(requestActivationCheck(creds, 'z7')).resolves.toBeUndefined();
+    }
+    expect(warn).toHaveBeenCalledTimes(4);
   });
 });
