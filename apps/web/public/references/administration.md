@@ -143,7 +143,7 @@ jq -n --argjson owner "$HPC_OWNER_ID" \
 Claude 状态的口径：
 
 - `paid`、`suspended` 与收据只认 Anthropic 官方发件域（`email.claude.com`、`mail.anthropic.com`、`research.anthropic.com`、`anthropic-safeguards.intercom-mail.com`）、DKIM 对齐且收件地址在 To 头里的来信。主题以 `Your account has been suspended` 开头记封号，以 `Your receipt from Anthropic` 开头或含 `subscription is confirmed` 记付费；有收据的地址也算付费，后缀汇总的 `paid` 与地址视图同一口径（事实表标了付费或有收据）。2026-11-17T16:00Z 之前收到、没有认证结果的历史收据按发件域与主题计入。两个标志只会由否变是。
-- `receipts` 按收到时间升序，每张 `{messageId,receivedAt,subject,amountCents,currency,tier,cardLast4}`：金额以分计，`cardLast4` 是扣款卡尾号，解析不到的字段为 null；原邮件永久删除后 `messageId` 为 null，收据保留。顶层 `tier` 取最近一张能识别金额的收据：$100 为 `5x`，$200 为 `20x`，其他金额为 null。
+- `receipts` 按收到时间升序，每张 `{messageId,receivedAt,subject,amountCents,currency,tier,cardLast4}`：金额以分计，`cardLast4` 是扣款卡尾号，解析不到的字段为 null；原邮件永久删除后 `messageId` 为 null，收据保留。顶层 `tier` 取最近一张能识别金额的收据：只按美元收据推断，$100 为 `5x`，$200 为 `20x`，其他金额或非美元币种为 null。
 - `anthropicMails`、`lastAnthropicMailAt` 统计发件域为 `anthropic.com`、`claude.com` 及其子域的来信（含回收站，不含已永久删除的），`anthropicMails > 0` 即收到过 Anthropic 来信（注册、登录链接等）；`loginLinkMails` 是其中登录链接邮件（主题以 `Secure link to log in to Claude` 或 `Your secure link to Claude` 开头）的数量。
 - 账号事实（`claude_address_facts`）与收据（`claude_receipts`）是只给管理员看的运维事实：邮件永久删除前先归纳留存，永久删除邮件、释放并清空历史、保留期清理都不会清掉它们。这是有意的设计，删信后后缀统计、档位与卡尾号仍可查。
 - 历史邮件由定时任务每 5 分钟分批回填，回填完成前历史收据与标志会陆续出现，不能据空结果断定没有收据。

@@ -4,7 +4,7 @@ import {
 } from '../../openapi-common.js';
 
 const tier = { ...nullable({ type: 'string', enum: [...CLAUDE_TIERS] }),
-  description: 'Max plan inferred from the amount: 10000 cents is 5x, 20000 is 20x; any other or unknown amount is null.' };
+  description: 'Max plan inferred from a USD amount: 10000 cents is 5x, 20000 is 20x; any other amount, a non-USD currency or an unknown amount is null.' };
 const address = { type: 'string', minLength: 3, maxLength: 318, description: 'Normalized lowercase address.', examples: ['alice@example.org'] };
 
 registerSchemas({
