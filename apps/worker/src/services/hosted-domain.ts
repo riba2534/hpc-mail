@@ -1113,7 +1113,7 @@ export async function reconnectHostedDomain(env: Env, viewer: Viewer, id: number
     }
     if (zone) {
       // NS 可能已改回：请 Cloudflare 立即复查，再按正常流程核对一次
-      await requestActivationCheck(creds, zone.id);
+      await requestActivationCheck(creds, zone.id).catch(rethrowBusy);
       released = await syncClaimed(env, creds, claim, { ctx }).catch(rethrowBusy);
     } else {
       released = await rebuildZone(env, creds, claim, viewer, settings, ctx, ip);

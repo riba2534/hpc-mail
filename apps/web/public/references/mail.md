@@ -391,6 +391,7 @@ hpc "$SEND_PATH" -X POST -H 'Content-Type: application/json' \
 | 原发送投递中断，已标为 `unknown` | 201，`status:"unknown"` | 按[部分失败补发](#部分失败补发)核对 `unknown` 的收件人 |
 | 原发送在外发前失败（网络、5xx），没有生成发件记录 | 继续发送 | 同 Key、同内容重试即可 |
 | 原请求仍在处理，或发件记录仍是 `pending` | 409 `send_in_progress` | 不换 Key 重发；查 `direction=outbound` 列表和详情核对，仍需确认时稍后用同 Key 重试 |
+| 原请求在生成发件记录前中断，占位超过 15 分钟 | 继续发送 | 占位已自动收回、没有发出；同 Key、同内容重试即可 |
 | 同一 Key 用于不同内容 | 409 `idempotency_mismatch` | 先核对原发送；新内容换新 Key |
 | 外发前的业务错误（400、403、404、413、429 等） | 原错误码 | 没有发出，幂等记录已释放；按 `error.fix` 修正后可继续用该 Key |
 
