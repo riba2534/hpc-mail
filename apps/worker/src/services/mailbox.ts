@@ -883,8 +883,8 @@ export const HOSTED_SEND_CLAIM_SQL = `INSERT OR IGNORE INTO mailboxes (address, 
   SELECT ?1, ?2, user_id, '' FROM hosted_domains WHERE domain = ?2 AND user_id = ?3
     AND status IN (${USABLE_HOSTED_SQL}) AND sending_status = 'ready'`;
 
-/** 收件域名的托管状态与该地址是否已有主人（?1 = 收件地址，?2 = 域名）；非托管域名无结果 */
-export const HOSTED_STATUS_SQL = `SELECT status, EXISTS (SELECT 1 FROM mailboxes WHERE address = ?1) AS claimed
+/** 收件域名的托管记录 id、状态与该地址是否已有主人（?1 = 收件地址，?2 = 域名）；非托管域名无结果 */
+export const HOSTED_STATUS_SQL = `SELECT id, status, EXISTS (SELECT 1 FROM mailboxes WHERE address = ?1) AS claimed
   FROM hosted_domains WHERE domain = ?2`;
 
 /** 托管域名的拒收原因：未生效、已停用，或地址数已达上限而新地址没能认领；其余返回 null */
