@@ -99,6 +99,22 @@ describe('Cloudflare 中可接入的域名', () => {
     client.clear();
   });
 
+  it('列表没取全（complete=false）时提示这次请求失败或被限流、稍后刷新，不提数量上限；取全时不提示', async () => {
+    routeGet(view([zone('ready.test')], { complete: false }));
+    let { client, unmount } = renderCard();
+    const notice = await screen.findByText(/没能从 Cloudflare 取全 zone 列表/);
+    expect(notice).toHaveTextContent('请求失败或被限流');
+    expect(notice).toHaveTextContent('刷新');
+    expect(notice.textContent).not.toMatch(/太多|上限|500/);
+    client.clear();
+    unmount();
+    routeGet(view([zone('ready.test')]));
+    ({ client } = renderCard());
+    expect(await screen.findByText('可直接接入')).toBeInTheDocument();
+    expect(screen.queryByText(/没能从 Cloudflare 取全/)).toBeNull();
+    client.clear();
+  });
+
   it('可直接接入：点一下就创建任务，不弹确认框', async () => {
     const ready = zone('ready.test');
     const task = { id: 7, domain: 'ready.test', mode: 'existing_zone', state: 'configuring', zoneId: ready.zoneId, steps: steps(), errorCode: '', lastError: '', updatedAt: '', nextCheckAt: null, cancelRequested: false };

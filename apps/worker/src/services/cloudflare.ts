@@ -224,6 +224,22 @@ export function zoneCreatedSince(zone: Pick<CfZone, 'created_on'> | null | undef
   return Boolean(zone?.created_on && new Date(zone.created_on).getTime() >= since.getTime() - 60_000);
 }
 
+/**
+ * 按 ID 读本账户的 zone，不依赖列表（账户里有多少 zone 都能直接找到）。不存在（403/9109、404/7003、400/1001）
+ * 或属于其他账户时返回 null；超时、5xx、429 与其他 4xx 原样抛出，调用方按结果不明处理，不当作不存在。
+ * 只用于只读判定，不做名称复核与可见性自检；要据此做破坏性判断时用 getZone。
+ */
+export async function getAccountZone(creds: CloudflareCredentials, zoneId: string): Promise<CfZone | null> {
+  let zone: CfZone;
+  try {
+    zone = await cf<CfZone>(creds, 'GET', `/zones/${zoneId}`);
+  } catch (error) {
+    if (maybeMissing(error)) return null;
+    throw error;
+  }
+  return zone.account?.id === creds.accountId ? zone : null;
+}
+
 /** zone 已被删除（账户里按名称也找不到该 id，且通过可见性自检）时返回 null */
 export async function getZone(creds: CloudflareCredentials, zoneId: string, name: string): Promise<CfZone | null> {
   try {
@@ -377,11 +393,66 @@ async function listPages<T>(creds: CloudflareCredentials, path: string, params: 
   return { items, complete: false, total };
 }
 
-/** 账户中 Token 可见的 zone（按名称排序）；默认最多 10 页（500 个），搜索在本地进行 */
-export function listAccountZones(creds: CloudflareCredentials, opts: { status?: CfZone['status']; maxPages?: number } = {}): Promise<CfPage<CfZone>> {
-  return listPages<CfZone>(creds, '/zones', {
+/** 全量列表：calls 为实际发出的请求数（含失败的页），error 为没取全的原因（第 1 页失败时直接抛出） */
+export interface CfList<T> extends CfPage<T> {
+  calls: number;
+  error?: unknown;
+}
+
+/** 全量翻页时其余页的并发数 */
+const PAGE_CONCURRENCY = 4;
+/**
+ * 只防 result_info 异常（缺页数或页数离谱）时无休止地翻页，远大于 Cloudflare 实际可达（每页 50 个时为 50 万条）；
+ * 超出时返回 complete=false，不截断当完整
+ */
+const PAGE_GUARD = 10_000;
+
+/**
+ * 取全部条目，与 Cloudflare 上的实际数量一致：先取第 1 页拿到 total_pages，其余页按 4 个并发取。
+ * 任一页失败（含 429）即停止发起新请求并返回 complete=false，调用方不能据此判定「不存在」。
+ * 没有分页信息时逐页取到不满一页为止。翻页期间有增删时按 id 去重。
+ */
+async function listAllPages<T extends { id: string }>(
+  creds: CloudflareCredentials, path: string, params: Record<string, string>, perPage: number,
+): Promise<CfList<T>> {
+  const pathOf = (page: number) => `${path}?${new URLSearchParams({ ...params, page: String(page), per_page: String(perPage) })}`;
+  const first = await cfFetch<T[]>(creds, 'GET', pathOf(1));
+  const pages: T[][] = [first.result ?? []];
+  const total = first.result_info?.total_count ?? null;
+  const declared = first.result_info?.total_pages ?? (total === null ? null : Math.ceil(total / perPage));
+  // 不知道总页数时只能逐页取，第 1 页不满即为全部
+  let last = declared ?? (pages[0]!.length < perPage ? 1 : Number.POSITIVE_INFINITY);
+  let next = 2;
+  let calls = 1;
+  let error: unknown;
+  const worker = async () => {
+    while (error === undefined && next <= Math.min(last, PAGE_GUARD)) {
+      const page = next++;
+      calls += 1;
+      try {
+        const batch = (await cfFetch<T[]>(creds, 'GET', pathOf(page))).result ?? [];
+        pages[page - 1] = batch;
+        if (declared === null && batch.length < perPage) last = page;
+      } catch (pageError) {
+        error ??= pageError;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: declared === null ? 1 : PAGE_CONCURRENCY }, worker));
+  const items = new Map<string, T>();
+  for (const batch of pages) for (const item of batch ?? []) items.set(item.id, item);
+  const complete = error === undefined && last <= PAGE_GUARD;
+  return { items: [...items.values()], complete, total, calls, ...(error === undefined ? {} : { error }) };
+}
+
+/** /zones 每页最多 50 个（Cloudflare 上限） */
+export const ZONE_PAGE_SIZE = 50;
+
+/** 账户中 Token 可见的全部 zone（按名称排序），数量与 Cloudflare 一致；搜索在本地进行 */
+export function listAccountZones(creds: CloudflareCredentials, opts: { status?: CfZone['status'] } = {}): Promise<CfList<CfZone>> {
+  return listAllPages<CfZone>(creds, '/zones', {
     'account.id': creds.accountId, order: 'name', direction: 'asc', ...(opts.status ? { status: opts.status } : {}),
-  }, 50, opts.maxPages ?? 10);
+  }, ZONE_PAGE_SIZE);
 }
 
 /** Email Routing 专用地址规则；每个域名最多 200 条，加上子域的规则，默认最多读 6 页 */
@@ -485,11 +556,10 @@ export async function findQueue(creds: CloudflareCredentials, name: string): Pro
   return queues.find((queue) => queue.queue_name === name) ?? null;
 }
 
-/** 投递到某个 Queue 的事件订阅（最多 20 页） */
-export async function listQueueSubscriptions(creds: CloudflareCredentials, queueId: string): Promise<CfEventSubscription[]> {
-  const page = await listPages<CfEventSubscription>(creds, `/accounts/${creds.accountId}/event_subscriptions/subscriptions`,
-    { queue_id: queueId }, 50, 20);
-  return page.items;
+/** 投递到某个 Queue 的全部事件订阅；complete=false 时调用方不能据此判定某个域名没有订阅 */
+export function listQueueSubscriptions(creds: CloudflareCredentials, queueId: string): Promise<CfList<CfEventSubscription>> {
+  return listAllPages<CfEventSubscription>(creds, `/accounts/${creds.accountId}/event_subscriptions/subscriptions`,
+    { queue_id: queueId }, 50);
 }
 
 export function createEventSubscription(creds: CloudflareCredentials, body: {

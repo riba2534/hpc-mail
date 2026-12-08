@@ -270,7 +270,7 @@ AI 模型默认未配置，翻译与自动 AI 提码默认关闭；翻译与验�
 
 | 方法与 `/api` 路径 | 契约 |
 |---|---|
-| `GET /admin/system-domains/zones?hidden=0\|1&refresh=0\|1` | 账户 zone 分类：`zones` 是可接入（available）与接入中（onboarding，行上带任务摘要），`others` 是已是系统域名、用户托管（管理员名下的会标出）与记录不一致；每次最多预检 10 个可接入 zone 给出 `readiness.verdict`（ready/confirm/blocked/pending），其余 `unchecked`；无凭据时 `configured:false` |
+| `GET /admin/system-domains/zones?hidden=0\|1&refresh=0\|1` | 账户 zone 分类：`zones` 是可接入（available）与接入中（onboarding，行上带任务摘要），`others` 是已是系统域名、用户托管（管理员名下的会标出）与记录不一致；每次最多预检 10 个可接入 zone 给出 `readiness.verdict`（ready/confirm/blocked/pending），其余 `unchecked`；无凭据时 `configured:false`。列表与账户里的 zone 数量一致、不设上限；`complete:false` 表示这次有一页没从 Cloudflare 取到（请求失败或被限流），稍后带 `refresh=1` 重试，不要据此判断某个 zone 不存在 |
 | `GET /admin/system-domains/precheck?mode=existing_zone&zoneId=…` 或 `?mode=new_zone&domain=…` | 只读预检：`checks`（severity none/info/confirm/blocker）、计划 `steps`、`requiredAcks`、`fingerprint`、RDAP 注册商；业务冲突不报错 |
 | `POST /admin/system-domains/onboardings` | 一键接入，体 `{mode,zoneId\|domain,fingerprint?,accept?}`；201 新建，同域名同方式进行中任务重放 200；需确认或有阻断时 409，`error.details.precheck` 带最新预检 |
 | `GET /admin/system-domains/onboardings?active=0\|1` | 任务列表（倒序） |
@@ -280,7 +280,7 @@ AI 模型默认未配置，翻译与自动 AI 提码默认关闭；翻译与验�
 | `POST /admin/system-domains/onboardings/:id/cancel` | 取消，体 `{deleteCreatedZone?}`；只有本任务创建且从未激活的 zone 才能删（`canDeleteZone`），否则 400 |
 | `PUT /admin/system-domains/hidden-zones` | `{domain,hidden,expectedRevision}` 隐藏或恢复可接入列表中的 zone，revision 过期 409 |
 
-流程：读 zones → 选一个 available zone → `verdict=ready` 直接 POST；`confirm` 先 GET precheck，把要确认的变更逐条告诉用户、取得授权后带 `fingerprint` 与 `accept`（即 `requiredAcks`）POST；`blocked` 按 `checks` 里的说明处理后再检测。任务状态 `creating_zone → awaiting_ns → configuring → finalizing → completed`，`needs_confirmation`、`blocked` 等人处理（blocked 每 30 分钟自动复检），每 5 分钟由定时任务推进；轮询详情即可。
+流程：读 zones → 选一个 available zone → `verdict=ready` 直接 POST；`confirm` 先 GET precheck，把要确认的变更逐条告诉用户、取得授权后带 `fingerprint` 与 `accept`（即 `requiredAcks`）POST；`blocked` 按 `checks` 里的说明处理后再检测。任务状态 `creating_zone → awaiting_ns → configuring → finalizing → completed`，`needs_confirmation`、`blocked` 等人处理（blocked 每 30 分钟自动复检），每 5 分钟由定时任务推进；轮询详情即可。接入完成后，每日维护只读巡检全部系统域名（zone 已激活、收件路由开启、catch-all 指向本站 Worker、发信接入且 DNS 就绪），发现漂移只写 Worker 日志（`system_domain.drift`），不改任何配置。
 
 ```bash
 # API="$BASE/api"，AUTH 为管理员 JWT；HPC_ZONE_ID 来自 zones，用户已确认 requiredAcks 中的每一项

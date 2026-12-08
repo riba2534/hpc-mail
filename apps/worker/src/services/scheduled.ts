@@ -42,7 +42,7 @@ import { cleanupDeliveryRefs } from './delivery-events.js';
 import { syncDeliveryEventSubscriptions } from './event-subscriptions.js';
 import { cleanupExpiredSuppressions } from './suppression.js';
 import { syncDueOnboarding } from './system-domain.js';
-import { SYSTEM_DOMAIN_CF_SCOPE, SYSTEM_DOMAIN_CF_WINDOW_MINUTES } from './zone-catalog.js';
+import { inspectSystemDomains, SYSTEM_DOMAIN_CF_SCOPE, SYSTEM_DOMAIN_CF_WINDOW_MINUTES } from './zone-catalog.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NINETY_DAYS_MS = 90 * DAY_MS;
@@ -244,6 +244,8 @@ async function runMaintenance(env: Env, report: StepReport[]): Promise<void> {
   await step(report, 'notification.cleanup', () => cleanupNotificationJobs(env));
   // 每日核对 Cloudflare 上的投递回执订阅（被删除的重建），并清理过期的回执对应关系与抑制条目
   await step(report, 'delivery_events.verify', () => syncDeliveryEventSubscriptions(env, { verify: true }));
+  // 只读巡检系统域名在 Cloudflare 上的收发配置，漂移记 system_domain.drift 日志，不修改配置
+  await step(report, 'system_domains.inspect', () => inspectSystemDomains(env));
   await step(report, 'delivery_events.cleanup', async () => await cleanupDeliveryRefs(env) + await cleanupExpiredSuppressions(env));
   await step(report, 'webhooks.cleanup', () => cleanupWebhookDeliveries(env));
   const db = createDb(env);
