@@ -65,6 +65,14 @@ export const MAX_SYSTEM_DOMAIN_CF_CALLS = 120;
  * 至少留出一次配置（预检 + 写入）的额度给接入任务与管理员的显式操作；超出的摘要显示为 unchecked
  */
 export const READINESS_CF_CALLS_CEILING = 100;
+/** 接入任务、预检与就绪摘要共用的额度 subject */
+const CF_SUBJECT = 'all';
+/**
+ * 账户 zone 列表单独计的额度（同 scope、subject 'zones'）：每 5 分钟 600 次，约为 Token 每 5 分钟 1200 次的一半。
+ * 大账户一次全量列表要上百页，不能挤占接入任务的 120 次
+ */
+export const ZONE_LIST_CF_SUBJECT = 'zones';
+export const MAX_ZONE_LIST_CF_CALLS = 600;
 /** 全局退避（settings 行 cf_backoff，{"until": 毫秒}，不进 SETTING_SCHEMAS）：收到 429 后至少停 5 分钟 */
 const MIN_BACKOFF_SECONDS = 300;
 const BACKOFF_UNTIL_SQL = "COALESCE((SELECT json_extract(value, '$.until') FROM settings WHERE key = 'cf_backoff'), 0)";
@@ -72,16 +80,19 @@ const BACKOFF_UNTIL_SQL = "COALESCE((SELECT json_extract(value, '$.until') FROM 
 export const cfWindow = (now = Date.now()): number => minuteWindow(SYSTEM_DOMAIN_CF_WINDOW_MINUTES, now);
 
 /** 守卫：本窗口已用 + calls 不超过上限，且不在 429 退避期内（匿名 ? 绑定，可直接作为 counterStatement 的 guard） */
-export function cfBudgetGuard(calls: number, now = Date.now(), ceiling = MAX_SYSTEM_DOMAIN_CF_CALLS): CounterGuard {
-  return andGuards(counterWithinGuard(SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(now), ceiling - calls),
+export function cfBudgetGuard(calls: number, now = Date.now(), ceiling = MAX_SYSTEM_DOMAIN_CF_CALLS, subject = CF_SUBJECT): CounterGuard {
+  return andGuards(counterWithinGuard(SYSTEM_DOMAIN_CF_SCOPE, subject, cfWindow(now), ceiling - calls),
     { sql: `${BACKOFF_UNTIL_SQL} <= ?`, params: [now] });
 }
 
 /** 预占 calls 次调用额度（与退避检查同一条语句）；不够或在退避期内返回 false */
-export async function reserveCfCalls(env: Env, calls: number, ceiling = MAX_SYSTEM_DOMAIN_CF_CALLS): Promise<boolean> {
+export async function reserveCfCalls(
+  env: Env, calls: number, ceiling = MAX_SYSTEM_DOMAIN_CF_CALLS, subject = CF_SUBJECT,
+): Promise<boolean> {
   if (calls <= 0) return true;
   const now = Date.now();
-  const result = await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(now), calls, 0, cfBudgetGuard(calls, now, ceiling)).all();
+  const result = await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, subject, cfWindow(now), calls, 0,
+    cfBudgetGuard(calls, now, ceiling, subject)).all();
   return counterResult(result) !== null;
 }
 
@@ -136,8 +147,8 @@ export function clearZoneCatalogCache(): void {
 }
 
 /**
- * 账户中 Token 可见的全部 zone，数量与 Cloudflare 一致，不设上限。按上次的总数预占页数，实际请求更多时补记差额
- * （管理员的显式操作，取全优先；超出的额度让本窗口内随后的接入请求等待）。
+ * 账户中 Token 可见的全部 zone，数量与 Cloudflare 一致，不设上限。调用额度记在列表自己的 subject 上，不占接入任务的额度：
+ * 按上次的总数预占页数（最多预占一个窗口的上限，账户再大也不会因为预占永远失败），实际请求更多时补记差额。
  * 某一页失败时 complete=false，限流时设置全局退避；没取全的结果不缓存，下次请求重新拉取。
  */
 export async function listCatalogZones(env: Env, creds: CloudflareCredentials, refresh = false): Promise<CfPage<CfZone>> {
@@ -146,8 +157,8 @@ export async function listCatalogZones(env: Env, creds: CloudflareCredentials, r
   if (!refresh && fresh && cached.accountId === creds.accountId) return cached.page;
   // 过期的缓存不再常驻（本次仍按它的总数预占）
   if (!fresh) zoneCache = null;
-  const estimate = zonePages(cached?.page.total ?? null);
-  await requireCfCalls(env, estimate);
+  const estimate = Math.min(zonePages(cached?.page.total ?? null), MAX_ZONE_LIST_CF_CALLS);
+  if (!(await reserveCfCalls(env, estimate, MAX_ZONE_LIST_CF_CALLS, ZONE_LIST_CF_SUBJECT))) throw cfBusyError();
   let list: CfList<CfZone>;
   try {
     list = await listAccountZones(creds);
@@ -159,7 +170,7 @@ export async function listCatalogZones(env: Env, creds: CloudflareCredentials, r
     await noteThrottle(env, list.error);
   }
   if (list.calls > estimate) {
-    await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(), list.calls - estimate).run()
+    await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, ZONE_LIST_CF_SUBJECT, cfWindow(), list.calls - estimate).run()
       .catch((error) => console.error('补记 Cloudflare 调用额度失败:', error));
   }
   const page: CfPage<CfZone> = { items: list.items, complete: list.complete, total: list.total };
@@ -676,7 +687,7 @@ export async function inspectSystemDomains(env: Env): Promise<number> {
     }
   });
   if (patrol.calls) {
-    await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(), patrol.calls).run()
+    await counterStatement(env, SYSTEM_DOMAIN_CF_SCOPE, CF_SUBJECT, cfWindow(), patrol.calls).run()
       .catch((error) => console.error('补记 Cloudflare 调用额度失败:', error));
   }
   if (patrol.throttle !== undefined) {

@@ -1,8 +1,9 @@
 import { env } from 'cloudflare:test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SystemDomainHiddenZones, SystemDomainZone, SystemDomainZonesView } from '@hpc-mail/shared';
+import { bumpCounter } from '../src/services/rate-counter.js';
 import { updateSettings } from '../src/services/setting.js';
-import { SYSTEM_DOMAIN_CF_WINDOW_MINUTES } from '../src/services/zone-catalog.js';
+import { cfWindow, SYSTEM_DOMAIN_CF_SCOPE, SYSTEM_DOMAIN_CF_WINDOW_MINUTES } from '../src/services/zone-catalog.js';
 import { FAKE_WORKER, fakeCloudflare, type FakeCloudflare } from './support/fake-cloudflare.js';
 import { actor, auditActions, call, data, errorOf, insertTask, resetSystemDomains } from './support/system-domains.js';
 
@@ -113,7 +114,8 @@ describe('zone 分类', () => {
     const f = await resetSystemDomains();
     cf = fakeCloudflare({ zones: Array.from({ length: 12 }, (_, i) => ({ name: f.domain(`a${String(i).padStart(2, '0')}`) })) });
     const admin = await actor('zc-admin');
-    // 列表 1 页 + 每个 zone 预占 10 次：第 10 个会超过 100
+    // 列表记在自己的额度上；接入任务已用 10 次 + 每个 zone 预占 10 次：第 10 个会超过 100
+    await bumpCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(), 10);
     const view = await zones(admin.jwt);
     expect(checked(view)).toBe(9);
     expect(view.zones.slice(0, 9).every((zone) => zone.readiness?.verdict === 'ready')).toBe(true);

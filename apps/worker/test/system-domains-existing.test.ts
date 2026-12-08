@@ -4,7 +4,7 @@ import type { SystemDomainOnboarding, SystemDomainPrecheck, SystemDomainZonesVie
 import { createApiKey } from '../src/services/api-key.js';
 import { bumpCounter } from '../src/services/rate-counter.js';
 import { syncDueOnboarding } from '../src/services/system-domain.js';
-import { cfWindow, MAX_SYSTEM_DOMAIN_CF_CALLS, SYSTEM_DOMAIN_CF_SCOPE } from '../src/services/zone-catalog.js';
+import { cfWindow, MAX_SYSTEM_DOMAIN_CF_CALLS, MAX_ZONE_LIST_CF_CALLS, SYSTEM_DOMAIN_CF_SCOPE, ZONE_LIST_CF_SUBJECT } from '../src/services/zone-catalog.js';
 import { FAKE_ACCOUNT, fakeCloudflare, fakeZoneId, type FakeCloudflare } from './support/fake-cloudflare.js';
 import {
   actor, auditActions, call, data, errorOf, makeDue, resetSystemDomains, runtime, systemList, task,
@@ -234,6 +234,9 @@ describe('凭据、额度与鉴权', () => {
     await makeDue(created.id);
 
     await bumpCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow(), MAX_SYSTEM_DOMAIN_CF_CALLS);
+    // zone 列表记在自己的额度上：接入任务的额度用完不影响列表，列表额度用完才 429
+    expect((await call('GET', `${BASE}/zones?refresh=1`, admin.jwt)).status).toBe(200);
+    await bumpCounter(env, SYSTEM_DOMAIN_CF_SCOPE, ZONE_LIST_CF_SUBJECT, cfWindow(), MAX_ZONE_LIST_CF_CALLS);
     const calls = cf.calls.length;
     for (const path of [`/zones?refresh=1`, `/precheck?mode=new_zone&domain=${f.domain('x')}`]) {
       expect((await errorOf(await call('GET', `${BASE}${path}`, admin.jwt), 429)).message).toBe('Cloudflare 接口繁忙，请稍后再试');
