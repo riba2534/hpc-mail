@@ -366,6 +366,33 @@ describe('草稿与附件绑定同一事务', () => {
     expect((await attachmentOf(mine.token))!.draftId).toBe(draft.id);
     expect((await attachmentOf(theirs.token))!.draftId).toBe(other.id);
   });
+
+  it('同时带新 base64 附件时，报错仍指向被占用的那个上传，本次新转存的附件随后释放', async () => {
+    const me = await account('draft-stuck-new');
+    const theirs = await upload(me.key, 't');
+    const draft = await data<Draft>(await call(env, '/v1/drafts', json(me.key, 'POST', { subject: 'v1' })), 201);
+    const other = await data<Draft>(await call(env, '/v1/drafts', json(me.key, 'POST', { subject: 'other' })), 201);
+    const before = new Set((await db.select().from(draftAttachments).where(eq(draftAttachments.userId, me.id)).all()).map((row) => row.token));
+    let fired = false;
+    const runtime = { ...env, db: hookedDb({
+      tag: (query) => query.startsWith('update "drafts"'),
+      hook: async (run) => {
+        if (!fired) {
+          fired = true;
+          await env.db.prepare('UPDATE draft_attachments SET draft_id = ? WHERE token = ?').bind(other.id, theirs.token).run();
+        }
+        return run();
+      },
+    }) } as Env;
+    const error = await data<ErrorBody>(await call(runtime, `/v1/drafts/${draft.id}`, json(me.key, 'PATCH', {
+      attachments: [{ filename: 'new.txt', contentType: 'text/plain', content: btoa('fresh') }],
+      attachmentTokens: [{ token: theirs.token }],
+    })), 400);
+    expect(fired).toBe(true);
+    expect(error.message).toBe(`附件已被草稿 #${other.id} 使用：${theirs.token}`);
+    const after = (await db.select().from(draftAttachments).where(eq(draftAttachments.userId, me.id)).all()).map((row) => row.token);
+    expect(after.filter((token) => !before.has(token))).toEqual([]);
+  });
 });
 
 describe('已发送或已删除草稿遗留的附件', () => {
