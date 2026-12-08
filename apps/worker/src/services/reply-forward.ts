@@ -11,6 +11,7 @@ import {
   type SendFrom,
 } from '@hpc-mail/shared';
 import { chunk } from '../lib/d1.js';
+import { cleanHeaderPhrase } from '../lib/email-address.js';
 import { AppError } from '../lib/errors.js';
 import { escapeHtml, htmlToText } from '../lib/text.js';
 import type { Env } from '../types.js';
@@ -71,14 +72,6 @@ function formatTime(date: Date): string {
 }
 
 const formatSender = (source: Source) => formatMailAddress({ address: source.fromAddress, name: source.fromName });
-
-/**
- * 原信显示名由外部发件方决定，历史邮件入库时没有过滤控制字符：带 CR/LF 的名字过不了发信的头部检查，
- * 调用方又改不了回复的收件人显示名，对这封信的回复就会稳定 400。预填前把控制字符（连同两侧空白）折叠成一个空格
- */
-function cleanDisplayName(name: string): string {
-  return name.replace(/\s*[\x00-\x1f\x7f]+\s*/g, ' ').trim();
-}
 
 /** 原 HTML 只取 body 内部，去掉脚本；没有 body 时整段使用 */
 function htmlInner(html: string): string {
@@ -207,7 +200,9 @@ export async function composeReply(
   const inbound = source.direction === 'inbound';
   const primary: MailAddress[] = inbound
     ? (source.replyTo.length ? source.replyTo.map((address) => ({ address, name: '' }))
-      : [{ address: source.fromAddress, name: cleanDisplayName(source.fromName) }])
+      // 原信显示名由外部发件方决定，历史邮件入库时没有清洗：带 CR/LF 的名字过不了发信的头部检查，
+      // 调用方又改不了回复的收件人显示名，对这封信的回复就会稳定 400
+      : [{ address: source.fromAddress, name: cleanHeaderPhrase(source.fromName) }])
     : recipients.to.map((address) => ({ address, name: '' }));
   const others = req.replyAll ? (inbound ? [...recipients.to, ...recipients.cc] : recipients.cc) : [];
   // 认领情况与完整正文（只在引用原文时读 R2）同时取

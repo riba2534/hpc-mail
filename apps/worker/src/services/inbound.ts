@@ -8,7 +8,7 @@ import { createDb } from '../db/client.js';
 import { attachments as attachmentsTable, messages } from '../db/schema.js';
 import { inboundAuth, type AuthSource } from '../lib/auth-results.js';
 import { d1Statement } from '../lib/d1.js';
-import { getEmailDomain, getNameFromEmail, normalizeEmail } from '../lib/email-address.js';
+import { cleanHeaderPhrase, getEmailDomain, getNameFromEmail, normalizeEmail } from '../lib/email-address.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { runLimited } from '../lib/concurrency.js';
 import { mailText } from '../lib/text.js';
@@ -220,11 +220,6 @@ function insertAttachmentsStatement(env: Env, messageId: number, rows: Attachmen
     .bind(messageId, JSON.stringify(rows));
 }
 
-/** 显示名里的 CR/LF 等控制字符换成空格：入库后会被回复、转发拿去当邮件头的显示名 */
-function cleanDisplayName(value: string): string {
-  return value.replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, ' ').trim().slice(0, 512);
-}
-
 /**
  * 收件链路：解析 → 去重 + 归属人 + 偏好的 D1 batch（往返期间完成提码与摘要）→ 非重复时原文与正文并行写 R2（不带 HTML 的短文本只进 D1）
  * → 落库 → 附件落 R2 → waitUntil(邮箱转发、AI 兜底 + 通知队列)。原文/正文/附件未完整保存则 SMTP 重试。
@@ -270,7 +265,8 @@ async function receiveInbound(
   const toAddress = normalizeEmail(message.to);
   const domain = getEmailDomain(toAddress);
   const fromAddress = normalizeEmail(email.from?.address);
-  const fromName = cleanDisplayName(email.from?.name || getNameFromEmail(fromAddress));
+  // 显示名入库后会被回复、转发拿去当邮件头的显示名：控制字符先折叠成空格
+  const fromName = cleanHeaderPhrase(email.from?.name || getNameFromEmail(fromAddress)).slice(0, 512);
   // 只采信 Cloudflare 加在最上方的 Authentication-Results，纯字符串解析，不增加往返
   const { auth, source: authSource } = inboundAuth(email.headers ?? [], fromAddress);
   trace.auth = authSource;

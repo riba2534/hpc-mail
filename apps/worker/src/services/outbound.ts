@@ -53,8 +53,8 @@ import { HOSTED_SEND_CLAIM_SQL, hostedWithdrawStatements, resolveDeliveryOwners 
 import { loadSourceMessage } from './message.js';
 import { loadNotifyOwners } from './notify-prefs.js';
 import {
-  andGuards, bumpCounter, counterReadStatement, counterResult, counterStatement, dayWindow, minuteWindow, OUTBOUND_QUOTA_SCOPE,
-  type CounterGuard,
+  andGuards, bumpCounter, counterReadStatement, counterResult, counterStatement, counterWithinGuard, dayWindow, minuteWindow,
+  OUTBOUND_QUOTA_SCOPE, type CounterGuard,
 } from './rate-counter.js';
 import { settleUrlFetch, urlFetchStatement } from './url-fetch-budget.js';
 import { getSettings } from './setting.js';
@@ -250,12 +250,12 @@ async function assertOutboundQuota(
   const subject = String(sender.userId);
   const window = dayWindow();
   const minute = minuteWindow(1);
-  const current = (column: 'count' | 'units') =>
-    `COALESCE((SELECT ${column} FROM rate_counters WHERE scope = ? AND subject = ? AND "window" = ?), 0)`;
-  const key = [OUTBOUND_QUOTA_SCOPE, subject, window];
   const limits: CounterGuard[] = [
-    ...(quota.dailyOutbound > 0 ? [{ sql: `${current('count')} + 1 <= ?`, params: [...key, quota.dailyOutbound] }] : []),
-    ...(quota.dailyRecipients > 0 ? [{ sql: `${current('units')} + ? <= ?`, params: [...key, recipientCount, quota.dailyRecipients] }] : []),
+    ...(quota.dailyOutbound > 0 ? [counterWithinGuard(OUTBOUND_QUOTA_SCOPE, subject, window, quota.dailyOutbound - 1)] : []),
+    ...(quota.dailyRecipients > 0 ? [{
+      sql: 'COALESCE((SELECT units FROM rate_counters WHERE scope = ? AND subject = ? AND "window" = ?), 0) + ? <= ?',
+      params: [OUTBOUND_QUOTA_SCOPE, subject, window, recipientCount, quota.dailyRecipients],
+    }] : []),
   ];
   const guard = counted ? andGuards(...limits) : undefined;
   // 外发日配额与 URL 附件的每分钟拉取额度（管理员也计）合在同一次往返里占用。拉取额度排在前面、带同一个守卫：
@@ -284,7 +284,7 @@ async function assertOutboundQuota(
   if (urlCount) {
     try { await settleUrlFetch(env, sender.userId, urlCount, minute, results[0]); }
     catch (error) {
-      if (hold) await releaseOutboundQuota(env, hold);
+      await releaseOutboundQuota(env, hold);
       throw error;
     }
   }
@@ -597,8 +597,6 @@ function summarize(
   };
 }
 
-const headerTokenFits = (token: string) => new TextEncoder().encode(token).byteLength <= MAX_HEADER_TOKEN_BYTES;
-
 /**
  * 校验并构造回复线程头（回复的原邮件须对发件人可见，同详情口径，不存在与不可见同为 source_unavailable）。
  * 原信的 Message-ID 与 References 由外部发件方决定、历史邮件入库时没有清洗：Message-ID 含空白或控制字符、
@@ -614,11 +612,11 @@ async function resolveReply(
   if (!replyToMessageId) return { reply: null, inReplyTo: null, references: '' };
   const orig = verified?.id === replyToMessageId
     ? verified : await loadSourceMessage(env, sender, replyToMessageId, '回复的原邮件不存在或不可见', 'reply');
-  if (!orig.messageId || /[\s\x00-\x1f\x7f]/.test(orig.messageId) || !headerTokenFits(orig.messageId)) {
+  if (!orig.messageId || /[\s\x00-\x1f\x7f]/.test(orig.messageId) || hasUnfoldableToken(orig.messageId)) {
     return { reply: null, inReplyTo: null, references: '' };
   }
   const references = [...new Set([orig.references, orig.inReplyTo, orig.messageId]
-    .filter(Boolean).flatMap(value => value!.match(/<[^<>\s\x00-\x1f\x7f]+>/g) ?? []))].filter(headerTokenFits).join(' ');
+    .filter(Boolean).flatMap(value => value!.match(/<[^<>\s\x00-\x1f\x7f]+>/g) ?? []))].filter((token) => !hasUnfoldableToken(token)).join(' ');
   return { reply: { inReplyTo: orig.messageId, references }, inReplyTo: orig.messageId, references };
 }
 
