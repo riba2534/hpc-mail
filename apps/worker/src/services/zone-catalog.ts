@@ -380,7 +380,8 @@ export async function evaluateNewZone(env: Env, creds: CloudflareCredentials, do
 // 隐藏列表（settings 行 system_domains：{"hiddenZones": string[], "revision": n}，不进 SETTING_SCHEMAS，直读 D1）
 
 const HIDDEN_KEY = 'system_domains';
-export const MAX_HIDDEN_ZONES = 500;
+/** 隐藏列表不限个数（与账户里的 zone 一样多也行），只按 settings 单行的存储体积兜底（D1 单行约 2MB） */
+export const MAX_HIDDEN_ZONES_BYTES = 1024 * 1024;
 
 function parseHidden(value: string | null | undefined): SystemDomainHiddenZones {
   try {
@@ -408,13 +409,14 @@ export async function updateHiddenZones(
   const has = current.hiddenZones.includes(req.domain);
   if (has === req.hidden) return current;
   const hiddenZones = req.hidden ? [...current.hiddenZones, req.domain] : current.hiddenZones.filter((item) => item !== req.domain);
-  if (hiddenZones.length > MAX_HIDDEN_ZONES) throw new AppError('validation_failed', `最多隐藏 ${MAX_HIDDEN_ZONES} 个域名`);
   const next = { hiddenZones, revision: current.revision + 1 };
+  const value = JSON.stringify(next);
+  if (value.length > MAX_HIDDEN_ZONES_BYTES) throw new AppError('validation_failed', '隐藏列表超过存储上限，请先恢复一些不再需要隐藏的域名');
   const written = await env.db.prepare(`INSERT INTO settings (key, value)
       SELECT ?1, ?2 WHERE ?3 = COALESCE((SELECT json_extract(value, '$.revision') FROM settings WHERE key = ?1), 0)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
       WHERE COALESCE(json_extract(settings.value, '$.revision'), 0) = ?3 RETURNING key`)
-    .bind(HIDDEN_KEY, JSON.stringify(next), current.revision).first();
+    .bind(HIDDEN_KEY, value, current.revision).first();
   if (!written) throw new AppError('conflict', '隐藏列表已被其他请求修改，请刷新后重试');
   await logAdminAction(env, actor, req.hidden ? 'system_domain.hide' : 'system_domain.unhide', req.domain, '', ip);
   return next;
