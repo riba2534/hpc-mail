@@ -125,13 +125,18 @@ function withR2(hooks: { put?: (key: string) => Promise<void> | void; afterPut?:
 
 const ledger = async (key: string) => (await db.select().from(storageCleanupJobs).where(eq(storageCleanupJobs.r2Key, key)).all()).length;
 
+/** 正文对象名：seed 加每次写入尝试的 16 位随机后缀 */
+const attemptPattern = (seed: string) => new RegExp(`^body/${seed}\\.[0-9a-f]{16}\\.json$`);
+const attemptKey = (seed: string) => expect.stringMatching(attemptPattern(seed));
+const isAttemptKey = (key: string, seed: string) => attemptPattern(seed).test(key);
+
 describe('新写入：正文全文在 R2，D1 只留搜索文本', () => {
   it('纯 HTML 收件：D1 不存 HTML、存 HTML 转出的文字（可被搜索）；详情、翻译读取与 wait include=body 都从 R2 读全文', async () => {
     const o = await owner('html-only');
     const html = `<div><h1>SEARCHMARK welcome</h1>${filler(200)}<p>HTMLTAILMARK</p></div>`;
     const { row, parsed } = await receive(o.address, mime(o.address, `html-only-${sequence}`, { html }));
     expect(row.bodyHtml).toBe('');
-    expect(row.bodyR2Key).toBe(`body/${row.ingestKey}.json`);
+    expect(row.bodyR2Key).toEqual(attemptKey(row.ingestKey!));
     expect(row.bodyText.startsWith('SEARCHMARK welcome')).toBe(true);
     expect(bytes(row.bodyText)).toBeLessThanOrEqual(BODY_PREVIEW_BYTES);
     expect(await r2Json(row.bodyR2Key!)).toEqual({ text: '', html: parsed.html });
@@ -153,7 +158,7 @@ describe('新写入：正文全文在 R2，D1 只留搜索文本', () => {
     const { row, parsed } = await receive(o.address, mime(o.address, `short-text-${sequence}`, { text: 'Your code is 123456' }));
     expect(parsed.text!.trim()).toBe('Your code is 123456');
     expect(row).toMatchObject({ bodyText: parsed.text, bodyHtml: '', bodyR2Key: null });
-    expect(await env.r2.head(`body/${row.ingestKey}.json`)).toBeNull();
+    expect((await env.r2.list({ prefix: `body/${row.ingestKey}` })).objects).toEqual([]);
     expect((await getMessageDetail(env, o.viewer, row.id)).bodyText).toBe(parsed.text);
   });
 
@@ -255,9 +260,9 @@ describe('历史正文回填', () => {
     expect(await offloadMailBodies(env)).toBe(3);
 
     const [a2, b2, c2, d2, e2] = [await rowOf(a.id), await rowOf(b.id), await rowOf(c.id), await rowOf(d.id), await rowOf(e.id)];
-    expect(a2).toMatchObject({ bodyR2Key: `body/ingest-a-${sequence}.json`, bodyHtml: '', bodyText: previewBody(htmlToText(html)) });
+    expect(a2).toMatchObject({ bodyR2Key: attemptKey(`ingest-a-${sequence}`), bodyHtml: '', bodyText: previewBody(htmlToText(html)) });
     expect(await r2Json(a2.bodyR2Key!)).toEqual({ text: '', html });
-    expect(b2).toMatchObject({ bodyR2Key: `body/msg-${b.id}.json`, bodyHtml: '', bodyText: 'text b' });
+    expect(b2).toMatchObject({ bodyR2Key: attemptKey(`msg-${b.id}`), bodyHtml: '', bodyText: 'text b' });
     expect(await r2Json(b2.bodyR2Key!)).toEqual({ text: 'text b', html: '<p>b</p>' });
     expect(c2).toMatchObject({ bodyR2Key: c.bodyR2Key, bodyHtml: '', bodyText: previewBody(full.text) });
     expect(await r2Json(c.bodyR2Key!)).toEqual(full);
@@ -291,7 +296,7 @@ describe('历史正文回填', () => {
     expect((await rowOf(fresh.id)).bodyHtml).toBe('<p>fresh</p>');
 
     expect(await offloadMailBodies(env, Date.now() + 2 * HOUR)).toBe(1);
-    expect(await rowOf(fresh.id)).toMatchObject({ bodyHtml: '', bodyR2Key: `body/msg-${fresh.id}.json` });
+    expect(await rowOf(fresh.id)).toMatchObject({ bodyHtml: '', bodyR2Key: attemptKey(`msg-${fresh.id}`) });
   });
 
   it('单行写 R2 失败只记录并跳过，其余行照常；到期后自动重试', async () => {
@@ -300,7 +305,7 @@ describe('历史正文回填', () => {
     const o = await owner('skip');
     const [x, y, z] = [await legacy({ address: o.address, bodyHtml: '<p>x</p>' }),
       await legacy({ address: o.address, bodyHtml: '<p>y</p>' }), await legacy({ address: o.address, bodyHtml: '<p>z</p>' })];
-    const faulty = withR2({ put: (key) => { if (key === `body/msg-${y.id}.json`) throw new Error('R2 unavailable'); } });
+    const faulty = withR2({ put: (key) => { if (isAttemptKey(key, `msg-${y.id}`)) throw new Error('R2 unavailable'); } });
 
     expect(await offloadMailBodies(faulty)).toBe(2);
     expect(await rowOf(y.id)).toMatchObject({ bodyHtml: '<p>y</p>', bodyR2Key: null });
@@ -314,7 +319,7 @@ describe('历史正文回填', () => {
     // 还没到重试时间：不动
     expect(await offloadMailBodies(env)).toBe(0);
     expect(await offloadMailBodies(env, Date.now() + 7 * HOUR)).toBe(1);
-    expect(await rowOf(y.id)).toMatchObject({ bodyHtml: '', bodyR2Key: `body/msg-${y.id}.json` });
+    expect(await rowOf(y.id)).toMatchObject({ bodyHtml: '', bodyR2Key: attemptKey(`msg-${y.id}`) });
     expect(await progress()).toMatchObject({ failed: [], failedTotal: 1, moved: 3 });
     vi.restoreAllMocks();
   });
@@ -324,9 +329,10 @@ describe('历史正文回填', () => {
     await resetProgress();
     const o = await owner('readback');
     const row = await legacy({ address: o.address, bodyHtml: '<p>readback</p>' });
-    const key = `body/msg-${row.id}.json`;
+    let key = '';
     const corrupted = { text: async () => 'corrupted' } as unknown as R2ObjectBody;
-    expect(await offloadMailBodies(withR2({ get: (name) => (name === key ? corrupted : undefined) }))).toBe(0);
+    expect(await offloadMailBodies(withR2({ put: (name) => { key = name; }, get: (name) => (name === key ? corrupted : undefined) }))).toBe(0);
+    expect(key).toEqual(attemptKey(`msg-${row.id}`));
     expect(await rowOf(row.id)).toMatchObject({ bodyHtml: '<p>readback</p>', bodyR2Key: null });
     expect((await progress()).failed).toMatchObject([{ id: row.id, error: 'R2 回读内容与 D1 正文不一致' }]);
     expect(await ledger(key)).toBe(1);
@@ -355,8 +361,12 @@ describe('历史正文回填', () => {
     await resetProgress();
     const o = await owner('purged');
     const row = await legacy({ address: o.address, bodyHtml: '<p>purged</p>', deletedAt: new Date() });
-    const key = `body/msg-${row.id}.json`;
-    const racing = withR2({ afterPut: async (name) => { if (name === key) await purgeMessages(env, o.viewer, [row.id]); } });
+    let key = '';
+    const racing = withR2({ afterPut: async (name) => {
+      if (!isAttemptKey(name, `msg-${row.id}`)) return;
+      key = name;
+      await purgeMessages(env, o.viewer, [row.id]);
+    } });
 
     expect(await offloadMailBodies(racing)).toBe(0);
     expect(await db.select().from(messages).where(eq(messages.id, row.id)).get()).toBeUndefined();
@@ -370,21 +380,76 @@ describe('历史正文回填', () => {
     vi.restoreAllMocks();
   });
 
+  it('没改到的行与游标在同一事务里记为失败：提交后进程立即中断也不丢重试线索', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await resetProgress();
+    const o = await owner('miss-atomic');
+    const row = await legacy({ address: o.address, bodyHtml: '<p>miss atomic</p>' });
+    let committed = false;
+    const racing = withR2({ afterPut: async (name) => {
+      if (isAttemptKey(name, `msg-${row.id}`)) await db.update(messages).set({ bodyHtml: '<p>changed meanwhile</p>' }).where(eq(messages.id, row.id));
+    } });
+    // 含改行与写进度的 batch 提交之后，再发出的任何 D1 请求都失败（进程被回收）
+    const dying = { ...racing, db: new Proxy(env.db, { get(target, property) {
+      if (property === 'batch') return async (statements: D1PreparedStatement[]) => {
+        if (committed) throw new Error('isolate terminated');
+        const result = await target.batch(statements);
+        if (statements.length > 2) committed = true;
+        return result;
+      };
+      if (property === 'prepare') return (query: string) => {
+        const statement = target.prepare(query);
+        return new Proxy(statement, { get(stmt, key) {
+          if (committed && ['run', 'all', 'first', 'raw'].includes(String(key))) return async () => { throw new Error('isolate terminated'); };
+          if (key === 'bind') return (...args: unknown[]) => {
+            const bound = stmt.bind(...args);
+            return new Proxy(bound, { get(inner, method) {
+              if (committed && ['run', 'all', 'first', 'raw'].includes(String(method))) return async () => { throw new Error('isolate terminated'); };
+              const value = Reflect.get(inner, method);
+              return typeof value === 'function' ? value.bind(inner) : value;
+            } });
+          };
+          const value = Reflect.get(stmt, key);
+          return typeof value === 'function' ? value.bind(stmt) : value;
+        } });
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === 'function' ? value.bind(target) : value;
+    } }) } as Env;
+
+    await offloadMailBodies(dying).catch(() => 0);
+    expect(committed).toBe(true);
+    const state = await progress();
+    expect(state.cursor).toBe(row.id);
+    expect(state.failed).toMatchObject([{ id: row.id, error: '回填期间该行被删除或改写', attempts: 1 }]);
+    expect(state).toMatchObject({ moved: 0, failedTotal: 1 });
+    expect(await offloadMailBodies(env, Date.now() + 7 * HOUR)).toBe(1);
+    expect((await getMessageDetail(env, o.viewer, row.id)).bodyHtml).toBe('<p>changed meanwhile</p>');
+    vi.restoreAllMocks();
+  });
+
   it('搬迁期间正文被改写：长度对不上不覆盖，重试时按新内容搬迁', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await resetProgress();
     const o = await owner('rewritten');
     const row = await legacy({ address: o.address, bodyHtml: '<p>before</p>' });
-    const key = `body/msg-${row.id}.json`;
+    let stale = '';
     const racing = withR2({ afterPut: async (name) => {
-      if (name === key) await db.update(messages).set({ bodyHtml: '<p>rewritten after read</p>' }).where(eq(messages.id, row.id));
+      if (!isAttemptKey(name, `msg-${row.id}`)) return;
+      stale = name;
+      await db.update(messages).set({ bodyHtml: '<p>rewritten after read</p>' }).where(eq(messages.id, row.id));
     } });
 
     expect(await offloadMailBodies(racing)).toBe(0);
     expect(await rowOf(row.id)).toMatchObject({ bodyHtml: '<p>rewritten after read</p>', bodyR2Key: null });
+    expect(await ledger(stale)).toBe(1);
     expect(await offloadMailBodies(env, Date.now() + 7 * HOUR)).toBe(1);
-    expect(await rowOf(row.id)).toMatchObject({ bodyHtml: '', bodyR2Key: key });
+    const key = (await rowOf(row.id)).bodyR2Key!;
+    expect(key).toEqual(attemptKey(`msg-${row.id}`));
+    expect(key).not.toBe(stale);
+    expect(await rowOf(row.id)).toMatchObject({ bodyHtml: '' });
     await processStorageCleanup(env, 1000);
+    expect(await env.r2.head(stale)).toBeNull();
     expect(await r2Json(key)).toEqual({ text: '', html: '<p>rewritten after read</p>' });
     expect((await getMessageDetail(env, o.viewer, row.id)).bodyHtml).toBe('<p>rewritten after read</p>');
     vi.restoreAllMocks();
@@ -409,18 +474,23 @@ describe('历史正文回填', () => {
     await expect(offloadMailBodies(broken)).rejects.toThrow('D1 unavailable');
     expect(await rowOf(kept.id)).toMatchObject({ bodyHtml: '<p>kept</p>', bodyR2Key: null });
     expect((await progress()).cursor).toBe(start);
-    const keys = [`body/msg-${kept.id}.json`, `body/msg-${dropped.id}.json`];
-    expect((await db.select().from(deliveryObjectLeases).where(inArray(deliveryObjectLeases.r2Key, keys)).all())).toHaveLength(2);
+    const leased = (await db.select().from(deliveryObjectLeases).all()).map((lease) => lease.r2Key);
+    const keys = [leased.find((key) => isAttemptKey(key, `msg-${kept.id}`))!, leased.find((key) => isAttemptKey(key, `msg-${dropped.id}`))!];
+    expect(keys.every(Boolean)).toBe(true);
 
     await purgeMessages(env, o.viewer, [dropped.id]);
     expect(await offloadMailBodies(env)).toBe(1);
-    expect(await rowOf(kept.id)).toMatchObject({ bodyHtml: '', bodyR2Key: keys[0] });
+    // 续跑换了新对象名，中断那次写入的对象不再被任何行引用
+    const current = (await rowOf(kept.id)).bodyR2Key!;
+    expect(current).toEqual(attemptKey(`msg-${kept.id}`));
+    expect(current).not.toBe(keys[0]);
 
     await db.update(deliveryObjectLeases).set({ expiresAt: new Date(0) }).where(inArray(deliveryObjectLeases.r2Key, keys));
     await expireDeliveryObjectLeases(env);
     await processStorageCleanup(env, 1000);
+    expect(await env.r2.head(keys[0]!)).toBeNull();
     expect(await env.r2.head(keys[1]!)).toBeNull();
-    expect(await r2Json(keys[0]!)).toEqual({ text: '', html: '<p>kept</p>' });
+    expect(await r2Json(current)).toEqual({ text: '', html: '<p>kept</p>' });
   });
 
   it('5 分钟定时任务接入回填', async () => {
@@ -428,7 +498,7 @@ describe('历史正文回填', () => {
     const o = await owner('cron');
     const row = await legacy({ address: o.address, bodyHtml: '<p>cron</p>' });
     await runScheduled(env, false);
-    expect(await rowOf(row.id)).toMatchObject({ bodyHtml: '', bodyR2Key: `body/msg-${row.id}.json` });
+    expect(await rowOf(row.id)).toMatchObject({ bodyHtml: '', bodyR2Key: attemptKey(`msg-${row.id}`) });
   });
 
   it('回填的读写都走主键或部分索引，不扫 messages 全表', async () => {
