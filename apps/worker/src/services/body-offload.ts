@@ -195,6 +195,7 @@ export async function offloadMailBodies(env: Env, now = Date.now()): Promise<num
 
   if (!plans.length && !retryIds.size && cursor === progress.cursor && caughtUp === progress.caughtUp) return 0;
   const count = (kind: Plan['kind'], items: { plan: Plan }[]) => items.filter((item) => item.plan.kind === kind).length;
+  const previousAttempts = new Map(progress.failed.map((item) => [item.id, item.attempts]));
   // 先按全部改写成功计数，没改到的行由同一事务里的 missedStatement 更正
   const next = withFailures({
     ...progress,
@@ -204,7 +205,7 @@ export async function offloadMailBodies(env: Env, now = Date.now()): Promise<num
     shrunk: progress.shrunk + count('shrink', updates),
     failed: progress.failed.filter((item) => !retryIds.has(item.id)),
     updatedAt: now,
-  }, failures, progress.failed, now);
+  }, failures, previousAttempts, now);
 
   const statements: D1PreparedStatement[] = updates.map((item) => item.statement);
   if (moves.length) {
@@ -217,7 +218,6 @@ export async function offloadMailBodies(env: Env, now = Date.now()): Promise<num
   statements.push(writeProgress(env, JSON.stringify(next), stored?.value ?? null));
   // 读取之后行被删除或改写（长度对不上）的没有改到：同一事务里记为失败，到期重试时重新读取（已删除的会移出记录）。
   // 不能等提交后再补写：游标已越过这些行，补写前中断就丢了重试线索
-  const previousAttempts = new Map(progress.failed.map((item) => [item.id, item.attempts]));
   const missedFrom = statements.length;
   statements.push(...updates.map(({ plan }) => missedStatement(env, plan, (previousAttempts.get(plan.id) ?? 0) + 1, now)));
   const results = await env.db.batch(statements);
@@ -230,15 +230,14 @@ export async function offloadMailBodies(env: Env, now = Date.now()): Promise<num
   return changed;
 }
 
-/** 把本次失败并入记录：累加尝试次数，按时间只保留最近 MAX_FAILED 条 */
+/** 把本次失败并入记录：按此前的尝试次数（id → 次数）累加，按时间只保留最近 MAX_FAILED 条 */
 function withFailures(
   progress: BodyOffloadProgress,
   failures: Map<number, string>,
-  previous: BodyOffloadFailure[],
+  attempts: Map<number, number>,
   now: number,
 ): BodyOffloadProgress {
   if (!failures.size) return progress;
-  const attempts = new Map(previous.map((item) => [item.id, item.attempts]));
   const failed = [
     ...progress.failed.filter((item) => !failures.has(item.id)),
     ...[...failures].map(([id, error]) => ({ id, error, at: now, attempts: (attempts.get(id) ?? 0) + 1 })),

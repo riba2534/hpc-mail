@@ -23,7 +23,7 @@ export interface IdempotencyHandle {
 
 /** 占位后超过这么久仍未绑定发件行，视为执行已中断（与草稿发送租约同一时长）：一定没有外发，可以回收 */
 export const IDEMPOTENCY_PENDING_STALE_MS = 15 * 60 * 1000;
-const STALE_DETAIL = '发送中断（超过 15 分钟未绑定发件行），未外发';
+const STALE_DETAIL = `发送中断（超过 ${IDEMPOTENCY_PENDING_STALE_MS / 60_000} 分钟未绑定发件行），未外发`;
 
 export type IdempotencyStart =
   | { kind: 'owner'; handle: IdempotencyHandle | null }

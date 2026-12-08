@@ -31,7 +31,7 @@ import { d1Statement } from '../lib/d1.js';
 import { decodeCursor, toPage } from '../lib/pagination.js';
 import { mailText } from '../lib/text.js';
 import type { Env, ExecCtx } from '../types.js';
-import { normalizeIdempotencyKey, type IdempotencyActor } from './idempotency.js';
+import { IDEMPOTENCY_PENDING_STALE_MS, normalizeIdempotencyKey, type IdempotencyActor } from './idempotency.js';
 import type { CounterGuard } from './rate-counter.js';
 import { bodyBytes, readMailBody, storeMailBody } from './mail-body.js';
 import { loadMessageSummary } from './message.js';
@@ -74,8 +74,8 @@ export type DraftRequestEnv = Pick<SendEnvironment, 'origin' | 'selfHosts' | 'ur
 
 /** 定时发送因 5xx 且确认未外发时最多尝试几次，之后标 failed；按本次安排计（attempt - schedule_attempt_base） */
 const MAX_SCHEDULED_ATTEMPTS = 3;
-/** sending 超过这么久仍未结束视为中断，由定时任务按幂等记录判定结果 */
-export const DRAFT_SENDING_LEASE_MS = 15 * 60 * 1000;
+/** sending 超过这么久仍未结束视为中断，由定时任务按幂等记录判定结果（与幂等占位超时同一时长） */
+export const DRAFT_SENDING_LEASE_MS = IDEMPOTENCY_PENDING_STALE_MS;
 /** 每分钟一次的派发最多认领几封、同时发几封；剩下的下一分钟继续 */
 const DISPATCH_BATCH = 20;
 const DISPATCH_CONCURRENCY = 4;
@@ -192,11 +192,14 @@ function assertSendable(content: StoredDraftContent, text: string, html: string,
   }
 }
 
+const uniqueTokens = (refs: AttachmentTokenRef[]) => [...new Set(refs.map((ref) => ref.token))];
+const placeholders = (values: unknown[]) => values.map(() => '?').join(', ');
+
 /**
  * 引用已有上传附件前核对：属于本人、已上传完成、没有被其他草稿引用。返回它们的合计大小（新附件的预算从剩余额度里扣）。
  */
 async function usableTokenBytes(env: Env, userId: number, refs: AttachmentTokenRef[], draftId: number | null): Promise<number> {
-  const tokens = [...new Set(refs.map((ref) => ref.token))];
+  const tokens = uniqueTokens(refs);
   if (!tokens.length) return 0;
   const rows = await createDb(env).select({
     token: draftAttachments.token, status: draftAttachments.status, draftId: draftAttachments.draftId, size: draftAttachments.size,
@@ -277,9 +280,6 @@ async function materialize(
   }
 }
 
-const uniqueTokens = (refs: AttachmentTokenRef[]) => [...new Set(refs.map((ref) => ref.token))];
-const placeholders = (values: unknown[]) => values.map(() => '?').join(', ');
-
 /** 本次引用的上传附件全部属于本人、已上传完成、没有被别的草稿占用（draftId 为 null 时是新建，只认没被占用的） */
 function attachmentsAvailable(userId: number, draftId: number | null, tokens: string[]): CounterGuard {
   if (!tokens.length) return { sql: '1', params: [] };
@@ -308,11 +308,6 @@ function attachmentRefStatements(env: Env, userId: number, draftId: number, vers
     ...(tokens.length ? [env.db.prepare(`UPDATE draft_attachments SET draft_id = ? WHERE user_id = ? AND (draft_id IS NULL OR draft_id = ?)
       AND token IN (${placeholders(tokens)}) AND ${guard}`).bind(draftId, userId, draftId, ...tokens, ...guardParams)] : []),
   ];
-}
-
-/** 保存没有生效时说明原因：附件被别的草稿占用、已删除或未上传完成时抛出具体的附件错误 */
-async function explainAttachmentConflict(env: Env, userId: number, draftId: number | null, refs: AttachmentTokenRef[]): Promise<void> {
-  await usableTokenBytes(env, userId, refs, draftId);
 }
 
 /** 正文对象不再被草稿引用时登记清理（与改动同一个 batch，放在改动之后） */
@@ -451,7 +446,8 @@ export async function createDraft(
     ]);
     const inserted = insertResult?.results[0];
     if (!inserted) {
-      await explainAttachmentConflict(env, actor.userId, null, prepared.content.attachmentTokens);
+      // 没有插入时说明原因：附件被别的草稿占用、已删除或未上传完成时按同一核对抛出具体的附件错误
+      await usableTokenBytes(env, actor.userId, prepared.content.attachmentTokens, null);
       throw new AppError('draft_limit_reached', `未发送的草稿最多 ${MAX_DRAFTS_PER_USER} 份`);
     }
     id = inserted.id;
@@ -526,28 +522,37 @@ export async function updateDraft(
     const latest = await db.select({ status: drafts.status, version: drafts.version }).from(drafts).where(eq(drafts.id, id)).get();
     if (!latest) throw notFound();
     if (latest.version === row.version && EDITABLE.includes(latest.status)) {
-      await explainAttachmentConflict(env, actor.userId, id, prepared.content.attachmentTokens);
+      // 版本与状态都没变：是附件不可用，按同一核对抛出具体的附件错误
+      await usableTokenBytes(env, actor.userId, prepared.content.attachmentTokens, id);
     }
     throw stateConflict(latest, conflictMessage(latest, '修改'));
   }
   return getDraft(env, owner, id);
 }
 
+/**
+ * 删除 where 选中的草稿（只用匿名 ?，params 按出现顺序）：正文对象登记清理、释放它们引用的上传附件、删草稿行，同一事务。
+ * 正文在删行之前按草稿行登记（此刻仍被草稿行引用，不能预过滤引用），清理器删除前按引用复核。
+ * 几条语句的条件在同一事务里取值相同，最后一条的 changes 即删掉的草稿数
+ */
+export function draftPurgeStatements(env: Env, where: string, params: unknown[]): D1PreparedStatement[] {
+  return [
+    env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key) SELECT body_r2_key FROM drafts
+      WHERE ${where} AND body_r2_key IS NOT NULL`).bind(...params),
+    ...releaseDrafts(env, `draft_id IN (SELECT id FROM drafts WHERE ${where})`, params),
+    env.db.prepare(`DELETE FROM drafts WHERE ${where}`).bind(...params),
+  ];
+}
+
 export async function deleteDraft(env: Env, owner: DraftOwner, id: number): Promise<void> {
   const db = createDb(env);
-  const userId = owner.userId;
-  const row = await db.select({ status: drafts.status, version: drafts.version, bodyR2Key: drafts.bodyR2Key }).from(drafts)
+  const row = await db.select({ status: drafts.status, version: drafts.version }).from(drafts)
     .where(and(eq(drafts.id, id), ownedBy(owner))).get();
   if (!row) throw notFound();
   if (row.status === 'sending') throw stateConflict(row, conflictMessage(row, '删除'));
-  // 删除与释放附件、正文同一事务；附件只在草稿确实被删掉后才释放（并发进入 sending 时都不动）
-  const released = `user_id = ? AND draft_id = ? AND NOT EXISTS (SELECT 1 FROM drafts WHERE id = ?)`;
-  const [deleted] = await env.db.batch([
-    env.db.prepare(`DELETE FROM drafts WHERE id = ? AND user_id = ? AND status <> 'sending' RETURNING id`).bind(id, userId),
-    ...releaseDrafts(env, released, [userId, id, id]),
-    ...bodyCleanupStatement(env, row.bodyR2Key),
-  ]);
-  if (!deleted?.results.length) {
+  // 删除与释放附件、正文同一事务，都带同一个状态守卫：并发进入 sending 时都不动
+  const results = await env.db.batch(draftPurgeStatements(env, `id = ? AND user_id = ? AND status <> 'sending'`, [id, owner.userId]));
+  if (!results.at(-1)?.meta.changes) {
     const latest = await db.select({ status: drafts.status, version: drafts.version }).from(drafts).where(eq(drafts.id, id)).get();
     if (latest) throw stateConflict(latest, conflictMessage(latest, '删除'));
   }
@@ -744,8 +749,9 @@ function schedulerRole(ownerRole: Role, key: SchedulerKey | undefined): Role {
  */
 async function recoverStale(env: Env, row: DraftRow): Promise<void> {
   const db = createDb(env);
+  // 调用方只传 claimed_at 已过租约的行，claimedAt 一定非空
   const sameRound = db.select({ id: drafts.id }).from(drafts).where(and(eq(drafts.id, row.id), eq(drafts.status, 'sending'),
-    eq(drafts.attempt, row.attempt), row.claimedAt ? eq(drafts.claimedAt, row.claimedAt) : isNull(drafts.claimedAt)));
+    eq(drafts.attempt, row.attempt), eq(drafts.claimedAt, row.claimedAt!)));
   await db.update(idempotencyRecords).set({ status: 'failed', errorDetail: '草稿发送中断，未外发', updatedAt: new Date() })
     .where(and(eq(idempotencyRecords.actorType, 'draft'), eq(idempotencyRecords.actorId, row.id), eq(idempotencyRecords.key, String(row.attempt)),
       eq(idempotencyRecords.status, 'pending'), isNull(idempotencyRecords.messageId), exists(sameRound)));
@@ -795,14 +801,13 @@ export async function dispatchDueDrafts(env: Env, ctx: ExecCtx, now = Date.now()
   const boxIds = [...new Set(due.flatMap((row) => (row.content.from?.mailboxId ? [row.content.from.mailboxId] : [])))];
   const addresses = [...new Set(due.flatMap((row) => (row.content.from?.localPart && row.content.from.domain
     ? [`${row.content.from.localPart}@${row.content.from.domain}`] : [])))];
-  const list = (values: unknown[]) => values.map(() => '?').join(', ');
   const [owners, keys, boxes] = await env.db.batch<Record<string, unknown>>([
-    env.db.prepare(`SELECT id, role, status, auth_version FROM users WHERE id IN (${list(ownerIds)})`).bind(...ownerIds),
+    env.db.prepare(`SELECT id, role, status, auth_version FROM users WHERE id IN (${placeholders(ownerIds)})`).bind(...ownerIds),
     keyIds.length
-      ? env.db.prepare(`SELECT id, status, expires_at, scopes, allowed_mailbox_ids, allowed_domains FROM api_keys WHERE id IN (${list(keyIds)})`).bind(...keyIds)
+      ? env.db.prepare(`SELECT id, status, expires_at, scopes, allowed_mailbox_ids, allowed_domains FROM api_keys WHERE id IN (${placeholders(keyIds)})`).bind(...keyIds)
       : env.db.prepare('SELECT NULL AS id WHERE 0'),
     boxIds.length || addresses.length
-      ? env.db.prepare(`SELECT id, domain, address FROM mailboxes WHERE id IN (${list(boxIds) || 'NULL'}) OR address IN (${list(addresses) || 'NULL'})`)
+      ? env.db.prepare(`SELECT id, domain, address FROM mailboxes WHERE id IN (${placeholders(boxIds) || 'NULL'}) OR address IN (${placeholders(addresses) || 'NULL'})`)
         .bind(...boxIds, ...addresses)
       : env.db.prepare('SELECT NULL AS id WHERE 0'),
   ]);
@@ -855,12 +860,7 @@ export async function dispatchDueDrafts(env: Env, ctx: ExecCtx, now = Date.now()
  */
 export async function purgeSentDrafts(env: Env, now = Date.now()): Promise<number> {
   const cutoff = now - SENT_DRAFT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-  const expired = `SELECT id FROM drafts WHERE status = 'sent' AND sent_at < ? LIMIT 1000`;
-  const results = await env.db.batch([
-    env.db.prepare(`INSERT OR IGNORE INTO storage_cleanup_jobs (r2_key) SELECT body_r2_key FROM drafts
-      WHERE id IN (${expired}) AND body_r2_key IS NOT NULL`).bind(cutoff),
-    ...releaseDrafts(env, `draft_id IN (${expired})`, [cutoff]),
-    env.db.prepare(`DELETE FROM drafts WHERE id IN (${expired})`).bind(cutoff),
-  ]);
+  const results = await env.db.batch(draftPurgeStatements(env,
+    `id IN (SELECT id FROM drafts WHERE status = 'sent' AND sent_at < ? LIMIT 1000)`, [cutoff]));
   return results.at(-1)!.meta.changes ?? 0;
 }
