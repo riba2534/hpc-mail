@@ -854,6 +854,26 @@ describe('审计修复：生命周期', () => {
     expect(cf.calls).toContain(`DELETE /zones/${zone.id}`);
   });
 
+  it('非等待状态残留的旧 pendingSince（旧版本推进到 active 未清）不沿用：zone 回到 pending 从现在起算，不删 zone', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    cf.ready(f.domain('elsewhere'));
+    const domain = f.domain();
+    const row = await seed(cf, owner.id, domain, {}, { status: 'active' });
+    const zone = cf.byName(domain)!;
+    await db.update(hostedDomains).set({ pendingSince: ago(30 * DAY), checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    zone.status = 'pending';
+    await syncHostedDomain(runtime, row.id);
+    const first = await rowOf(row.id);
+    expect(first).toMatchObject({ status: 'pending', zoneStatus: 'pending' });
+    expect(first.pendingSince!.getTime()).toBeGreaterThan(Date.now() - MINUTE);
+    await db.update(hostedDomains).set({ checkedAt: null }).where(eq(hostedDomains.id, row.id));
+    await syncHostedDomain(runtime, row.id);
+    expect(await rowOf(row.id)).toMatchObject({ status: 'pending', zoneStatus: 'pending' });
+    expect(cf.calls).not.toContain(`DELETE /zones/${zone.id}`);
+  });
+
   it('迁移 0035 回填：从未生效的 pending 按创建时间，曾生效的从迁移时起算，已有值与其他状态不动', async () => {
     const cf = fakeCloudflare();
     const f = await fixture();

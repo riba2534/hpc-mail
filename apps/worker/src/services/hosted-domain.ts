@@ -861,8 +861,9 @@ async function syncClaimed(env: Env, creds: CloudflareCredentials, claim: SyncCl
   if (!zone) return zoneGone(env, creds, claim, now, opts.ctx);
   if (zone.status === 'pending' || zone.status === 'initializing') {
     const { hosted_domains: cfg } = await getSettings(env);
-    // 到期按进入等待的时间算：曾生效的域名 zone 回到 pending 时从这一刻起算，不按最初的添加时间
-    const pendingSince = pendingStart(row, now);
+    // 到期按进入等待的时间算：曾生效的域名 zone 回到 pending 时从这一刻起算，不按最初的添加时间。
+    // 只有本来就在等待的行才沿用记下的时间；其他状态（含旧版本推进到 active 却没清掉这一列的行）一律从现在起算
+    const pendingSince = row.status === 'pending' ? pendingStart(row, now) : now;
     if (row.status === 'pending' && now.getTime() > pendingSince.getTime() + cfg.pendingDays * DAY) {
       if (!row.activatedAt) {
         await dropPending(env, creds, row, `${cfg.pendingDays} 天内未完成 NS 修改，已自动删除`);
