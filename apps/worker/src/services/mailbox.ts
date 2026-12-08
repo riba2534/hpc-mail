@@ -1,5 +1,5 @@
 import {
-  HOSTED_DOMAIN_USABLE_STATUSES,
+  HOSTED_DOMAIN_USABLE_STATUSES, RESERVED_USERNAMES,
   type BatchClaimMailboxResult, type ClaimMailboxRequest, type ClaimPlanStrategy, type HostedDomainStatus, type Mailbox, type MailboxAvailability,
   type MailboxTransferResult, type MailboxUnavailableReason, type Page, type Role, type TransferMailboxRequest,
 } from '@hpc-mail/shared';
@@ -665,6 +665,8 @@ export async function transferMailbox(
   if (!row) throw new AppError('not_found', '邮箱不存在');
   const target = await db.select().from(users).where(eq(users.id, req.userId)).get();
   if (!target) throw new AppError('not_found', '目标用户不存在');
+  // 系统保留用户（CI 冒烟账号）认领了邮箱会让部署前的冒烟账号检查失败
+  if (RESERVED_USERNAMES.includes(target.username)) throw new AppError('validation_failed', '不能过户给系统保留用户');
   if (target.status !== 'active') throw new AppError('validation_failed', '只能过户给启用中的用户');
   const resultFor = async (box: MailboxRow, transferred: boolean, revokedShares = 0): Promise<MailboxTransferResult> => {
     const count = await db.select({ value: sql<number>`COUNT(*)` }).from(messages).where(eq(messages.address, box.address)).get();
