@@ -12,7 +12,7 @@ import {
 import {
   backfillClaudeReceipts, fillIncompleteReceipts, harvestRecentClaudeReceipts, parseClaudeReceipt, RECEIPT_BACKFILL_PROGRESS_KEY,
   RECEIPT_BACKFILL_SCAN_SQL, RECEIPT_FILL_PROGRESS_KEY, RECEIPT_FILL_SCAN_SQL, RECEIPT_LEGACY_AUTH_CUTOFF_MS, RECEIPT_PURGE_SQL,
-  RECEIPT_WINDOW_SQL, type ReceiptBackfillProgress,
+  RECEIPT_WINDOW_SQL, type ReceiptBackfillProgress, type ReceiptFillProgress,
 } from '../src/services/claude-receipts.js';
 import { releaseMailbox } from '../src/services/mailbox.js';
 import { purgeMatchingMessages } from '../src/services/message-lifecycle.js';
@@ -557,5 +557,43 @@ describe('收据字段补全与币种', () => {
     expect(mixed!.tier).toBeNull();
     expect(euro).toMatchObject({ tier: null, receipts: [{ amountCents: 20_000, currency: 'EUR', tier: null }] });
     expect(usd).toMatchObject({ tier: '20x' });
+  });
+});
+
+describe('收据补全遇到持续读不出的全文', () => {
+  it('同一行连续失败两轮停住并记下次数，第三轮越过它，补全其后的行', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const domain = domainOf();
+    const last = await env.db.prepare('SELECT coalesce(max(id), 0) AS id FROM claude_receipts').first<{ id: number }>();
+    // 旧进度没有重试字段
+    await env.db.prepare('DELETE FROM settings WHERE key = ?').bind(RECEIPT_FILL_PROGRESS_KEY).run();
+    await env.db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)')
+      .bind(RECEIPT_FILL_PROGRESS_KEY, JSON.stringify({ cursor: last!.id, recorded: 0, caughtUp: false, updatedAt: 0 })).run();
+    const fill = async () => {
+      const row = await env.db.prepare('SELECT value FROM settings WHERE key = ?').bind(RECEIPT_FILL_PROGRESS_KEY).first<{ value: string }>();
+      return JSON.parse(row!.value) as ReceiptFillProgress;
+    };
+    await env.r2.put('body/receipt-corrupt.json', '{not json');
+    await env.r2.put('body/receipt-after.json', JSON.stringify({ text: SAMPLE.replace('with - 4242', 'with - 3333'), html: '' }));
+    const plain = (address: string, bodyR2Key: string) => db.insert(messages).values({ address, domain, direction: 'inbound', status: 'received',
+      fromAddress: INVOICE, subject: 'Your receipt from Anthropic, PBC', bodyText: 'Receipt from Anthropic', bodyR2Key }).returning().get();
+    const corrupt = (await plain(`corrupt@${domain}`, 'body/receipt-corrupt.json'))!;
+    const after = (await plain(`after@${domain}`, 'body/receipt-after.json'))!;
+    const record = (messageId: number) => db.insert(claudeReceipts).values({ messageId, address: `x@${domain}`, domain, receivedAt: new Date(),
+      subject: 'Your receipt', amountCents: 10_000, currency: 'USD', cardLast4: null }).returning({ id: claudeReceipts.id }).get();
+    const corruptRow = (await record(corrupt.id))!;
+    await record(after.id);
+
+    for (const round of [1, 2]) {
+      expect(await fillIncompleteReceipts(env)).toBe(0);
+      expect(await fill()).toMatchObject({ cursor: last!.id, retryId: corruptRow.id, retries: round });
+      expect((await receiptsOf([after.id])).get(after.id)).toMatchObject({ cardLast4: null });
+    }
+    expect(await fillIncompleteReceipts(env)).toBe(1);
+    expect((await receiptsOf([corrupt.id, after.id])).get(after.id)).toMatchObject({ cardLast4: '3333' });
+    expect((await receiptsOf([corrupt.id])).get(corrupt.id)).toMatchObject({ cardLast4: null });
+    const progress = await fill();
+    expect(progress.cursor).toBeGreaterThan(corruptRow.id);
+    expect(progress).toMatchObject({ retryId: 0, retries: 0 });
   });
 });

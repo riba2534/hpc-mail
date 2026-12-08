@@ -46,10 +46,12 @@ const R2_TIME_PER_RUN_MS = 10_000;
 /** 补全单轮按 id 检查的收据行数与最多改写的行数 */
 const FILL_SCAN_ROWS = 500;
 const FILL_MAX_ROWS = 50;
+/** 同一行连续这么多轮读不出全文（对象损坏等持续性错误）就越过它，不让补全永久停在这一行 */
+const FILL_MAX_READ_FAILURES = 3;
 
 /** 进度行的 key：不在 SETTING_SCHEMAS 中，设置读取与管理接口都不会带出它 */
 export const RECEIPT_BACKFILL_PROGRESS_KEY = 'maintenance.claude_receipts';
-/** 补全进度：形状同回填进度，cursor 为已检查到的 claude_receipts.id，recorded 为累计补全的行数 */
+/** 补全进度：形状同回填进度，cursor 为已检查到的 claude_receipts.id，recorded 为累计补全的行数，另带重试计数 */
 export const RECEIPT_FILL_PROGRESS_KEY = 'maintenance.claude_receipts_fill';
 
 export interface ReceiptBackfillProgress {
@@ -60,6 +62,12 @@ export interface ReceiptBackfillProgress {
   /** 游标已追到 1 小时前的最新行：历史收据已回填完，此后每轮只检查新行 */
   caughtUp: boolean;
   updatedAt: number;
+}
+
+export interface ReceiptFillProgress extends ReceiptBackfillProgress {
+  /** 上一轮停在哪一行（读全文出错）与这一行已连续失败的轮数；没有停住时都为 0，旧进度缺这两个字段按 0 处理 */
+  retryId: number;
+  retries: number;
 }
 
 export interface ParsedReceipt {
@@ -287,19 +295,30 @@ interface FillRow {
   body_r2_key: string | null;
 }
 
+/** 旧进度没有重试字段、或字段不合法时按 0 处理 */
+function parseFillProgress(raw: string | undefined): ReceiptFillProgress {
+  const progress = parseProgress(raw) as Partial<ReceiptFillProgress> & ReceiptBackfillProgress;
+  const count = (value: unknown) => (Number.isSafeInteger(value) && (value as number) > 0 ? value as number : 0);
+  return { ...progress, retryId: count(progress.retryId), retries: count(progress.retries) };
+}
+
 /**
  * 补全已记录的收据：缺金额或卡尾号、原邮件仍在的，读完整正文（R2 或 D1 里的全文，含 HTML）重新解析，只填空着的字段，
  * 已有的值不改，幂等。按 claude_receipts.id 游标推进，每行读到全文后才越过它；R2 读取出错或额度用完就停，留给下一轮。
+ * 同一行连续 FILL_MAX_READ_FAILURES 轮读取出错（对象损坏等）才放弃并越过它，计数记在进度里。
  * 返回本轮改写的行数。D1 往返：读进度 1 次、取行 1 次、写字段与进度 1 次（同一事务）。
  */
 export async function fillIncompleteReceipts(env: Env, now = Date.now(), budget: Budget = newBudget()): Promise<number> {
   const stored = await env.db.prepare('SELECT value FROM settings WHERE key = ?1')
     .bind(RECEIPT_FILL_PROGRESS_KEY).first<{ value: string }>();
-  const progress = parseProgress(stored?.value);
+  const progress = parseFillProgress(stored?.value);
   const { results } = await env.db.prepare(RECEIPT_FILL_SCAN_SQL).bind(progress.cursor, FILL_SCAN_ROWS).all<FillRow>();
 
   const fills: (ParsedReceipt & { id: number })[] = [];
   let cursor = progress.cursor;
+  // 本轮停在读取出错的行时记下它与连续失败的轮数；越过之后清零
+  let retryId = 0;
+  let retries = 0;
   for (const row of results) {
     if (row.source_id !== null) {
       if (fills.length >= FILL_MAX_ROWS) break;
@@ -310,8 +329,16 @@ export async function fillIncompleteReceipts(env: Env, now = Date.now(), budget:
         try {
           full = await readMailBody(env, { bodyText: row.body_text ?? '', bodyHtml: '', bodyR2Key: row.body_r2_key });
         } catch (error) {
-          console.error('收据全文读取失败，留给下一轮补全:', row.id, error);
-          break;
+          const failures = progress.retryId === row.id ? progress.retries + 1 : 1;
+          if (failures < FILL_MAX_READ_FAILURES) {
+            console.error('收据全文读取失败，留给下一轮补全:', row.id, failures, error);
+            retryId = row.id;
+            retries = failures;
+            break;
+          }
+          console.error('收据全文连续读取失败，放弃补全这一行:', row.id, failures, error);
+          cursor = row.id;
+          continue;
         }
       } else {
         full = { bodyText: row.body_text ?? '', bodyHtml: row.body_html ?? '' };
@@ -323,9 +350,10 @@ export async function fillIncompleteReceipts(env: Env, now = Date.now(), budget:
     cursor = row.id;
   }
 
-  if (cursor === progress.cursor) return 0;
-  const next: ReceiptBackfillProgress = { cursor, recorded: progress.recorded + fills.length,
-    caughtUp: results.length < FILL_SCAN_ROWS && cursor === results.at(-1)!.id, updatedAt: now };
+  // 游标没动但重试计数变了也要写回，否则持续出错的行每轮都从第 1 次算起
+  if (cursor === progress.cursor && retryId === progress.retryId && retries === progress.retries) return 0;
+  const next: ReceiptFillProgress = { cursor, recorded: progress.recorded + fills.length,
+    caughtUp: results.length < FILL_SCAN_ROWS && cursor === (results.at(-1)?.id ?? cursor), updatedAt: now, retryId, retries };
   // 只填空着的字段（金额与币种成对）；进度按读到的原值比较后写入，并发的另一轮已推进时不覆盖（填字段本身幂等）
   const batch = await env.db.batch([
     ...fills.map((fill) => env.db.prepare(`UPDATE claude_receipts SET amount_cents = coalesce(amount_cents, ?2),
