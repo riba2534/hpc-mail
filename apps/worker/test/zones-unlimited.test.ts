@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SystemDomainPrecheck, SystemDomainZonesView } from '@hpc-mail/shared';
 import { listAccountZones } from '../src/services/cloudflare.js';
 import { readCounter } from '../src/services/rate-counter.js';
-import { cfWindow, SYSTEM_DOMAIN_CF_SCOPE, SYSTEM_DOMAIN_CF_WINDOW_MINUTES } from '../src/services/zone-catalog.js';
+import {
+  cfWindow, MAX_SYSTEM_DOMAIN_CF_CALLS, MAX_ZONE_LIST_CF_CALLS, SYSTEM_DOMAIN_CF_SCOPE, SYSTEM_DOMAIN_CF_WINDOW_MINUTES, ZONE_LIST_CF_SUBJECT,
+} from '../src/services/zone-catalog.js';
 import { FAKE_ACCOUNT, FAKE_TOKEN, FAKE_WORKER, fakeCloudflare, type FakeCloudflare } from './support/fake-cloudflare.js';
 import { actor, call, data, errorOf, resetSystemDomains } from './support/system-domains.js';
 
@@ -45,10 +47,49 @@ describe('账户 zone 列表不设上限，与 Cloudflare 一致', () => {
     expect(listCalls(cf)).toHaveLength(18);
     expect(new Set(listCalls(cf).map((r) => r.query.get('page')))).toEqual(new Set(Array.from({ length: 18 }, (_, i) => String(i + 1))));
     expect(listCalls(cf).every((r) => r.query.get('per_page') === '50' && r.query.get('account.id') === FAKE_ACCOUNT)).toBe(true);
-    // 预占 1 页 + 补记 17 页（未激活的 zone 预检不调用 Cloudflare）
-    expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow())).count).toBe(18);
+    // 记在列表自己的额度上：预占 1 页 + 补记 17 页；接入任务的额度不动（未激活的 zone 预检不调用 Cloudflare）
+    expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, ZONE_LIST_CF_SUBJECT, cfWindow())).count).toBe(18);
+    expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow())).count).toBe(0);
     await zones(admin.jwt);
     expect(listCalls(cf)).toHaveLength(18);
+  });
+
+  it('6500 个 zone（130 页）：记下总数后刷新仍能预占并取全；列表额度不挤占随后的接入预检', async () => {
+    await awayFromWindowEdge();
+    const f = await resetSystemDomains();
+    cf = fakeCloudflare({ zones: [...pendingZones(f.prefix, 6499), { name: `${f.prefix}-zz-last.test` }] });
+    const admin = await actor('zu-admin');
+    expect((await zones(admin.jwt)).counts.available).toBe(6500);
+    // 第二次按记下的 130 页预占（超过接入任务的 120 次上限，但列表有自己的额度）
+    const again = await zones(admin.jwt, '?refresh=1');
+    expect(again).toMatchObject({ complete: true, counts: { available: 6500 } });
+    expect(listCalls(cf)).toHaveLength(260);
+    expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, ZONE_LIST_CF_SUBJECT, cfWindow())).count).toBe(260);
+    const last = cf.zoneByName(`${f.prefix}-zz-last.test`)!;
+    expect((await call('GET', `${BASE}/precheck?mode=existing_zone&zoneId=${last.id}`, admin.jwt)).status).toBe(200);
+    expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, 'all', cfWindow())).count).toBeLessThanOrEqual(MAX_SYSTEM_DOMAIN_CF_CALLS);
+  });
+
+  it(`预占最多一个窗口的上限（${MAX_ZONE_LIST_CF_CALLS} 次）：账户再大也不会因为预占永远失败`, async () => {
+    await awayFromWindowEdge();
+    const f = await resetSystemDomains();
+    // 只让列表请求返回一个很大的 total，不真的造这么多 zone
+    cf = fakeCloudflare({ zones: pendingZones(f.prefix, 3) });
+    // 列表响应报告 10 万个 zone（对应 2000 页），只返回 1 页，不真的造这么多
+    const original = cf.fetchMock.getMockImplementation()!;
+    cf.fetchMock.mockImplementation(async (input, init) => {
+      const response = await original(input, init);
+      const url = new URL(String(input));
+      if (url.pathname !== '/client/v4/zones' || url.searchParams.get('name')) return response;
+      const body = await response.json() as { result_info: Record<string, number> };
+      return new Response(JSON.stringify({ ...body, result_info: { ...body.result_info, total_count: 100_000, total_pages: 1 } }), { status: 200 });
+    });
+    const admin = await actor('zu-admin');
+    await zones(admin.jwt);
+    // 下一个窗口（清掉本窗口计数）：按记下的总数要预占 2000 次，截到 600 后仍能发出请求
+    await env.db.prepare(`DELETE FROM rate_counters WHERE scope = ?`).bind(SYSTEM_DOMAIN_CF_SCOPE).run();
+    expect((await call('GET', `${BASE}/zones?refresh=1`, admin.jwt)).status).toBe(200);
+    expect((await readCounter(env, SYSTEM_DOMAIN_CF_SCOPE, ZONE_LIST_CF_SUBJECT, cfWindow())).count).toBe(MAX_ZONE_LIST_CF_CALLS);
   });
 
   it('其余页并发拉取，最多同时 4 个请求', async () => {
