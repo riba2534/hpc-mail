@@ -27,7 +27,9 @@ import { bumpCounter, dayWindow } from './rate-counter.js';
 import { getSettings } from './setting.js';
 import { bodyBytes, D1_BODY_LIMIT, storeMailBody } from './mail-body.js';
 import { forwardReceivedMail } from './forwarding.js';
-import { HOSTED_AUTO_CLAIM_SQL, HOSTED_STATUS_SQL, NOTIFY_OWNER_IDS_SQL, hostedRejectReason } from './mailbox.js';
+import {
+  HOSTED_AUTO_CLAIM_SQL, HOSTED_STATUS_SQL, NOTIFY_OWNER_IDS_SQL, hostedRejectReason, hostedWithdrawStatements,
+} from './mailbox.js';
 import { enqueueMailNotifications } from './notification-jobs.js';
 import { consumeCanaryMail } from './ops-probe.js';
 import { attachmentKey, attemptSuffix, bodyKey, getExt, putObject, sha256Hex16 } from './storage.js';
@@ -454,11 +456,10 @@ async function receiveInbound(
       createdAt: new Date(),
     }).returning({ id: messages.id }));
     // 托管域名：插入与复核同一事务，前置读取的那条域名记录已不在或进入删除时撤回这一行、拒收，
-    // 本次写入的原文与正文一并登记清理。否则删除流程可能已清空该域并删掉记录，晚到的这封信成了没人回收的孤儿
+    // 本次写入的原文与正文一并登记清理（见 hostedWithdrawStatements）
     const results = await env.db.batch(lookup.hostedId === null ? [insert] : [
       insert,
-      env.db.prepare(`DELETE FROM messages WHERE ingest_key = ?1 AND NOT EXISTS (SELECT 1 FROM hosted_domains
-        WHERE id = ?2 AND domain = ?3 AND status <> 'deleting') RETURNING id`).bind(ingestKey, lookup.hostedId, domain),
+      ...hostedWithdrawStatements(env, { where: 'messages.ingest_key = ?', params: [ingestKey] }, lookup.hostedId, domain),
       releaseStatement(env, [rawR2Key, bodyR2Key]),
     ]);
     if (results[1]?.results.length) {

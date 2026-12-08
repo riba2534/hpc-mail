@@ -49,7 +49,7 @@ import { extractCodeByRegex } from './code-extract.js';
 import { extractVerificationLink } from './link-extract.js';
 import { hasRasterSignature, isRestrictedForwardAttachment, protectMailBody, safeMailContentId } from './protected-mail.js';
 import { assertHostedSendable, getRoutableDomains } from './domain.js';
-import { HOSTED_SEND_CLAIM_SQL, resolveDeliveryOwners } from './mailbox.js';
+import { HOSTED_SEND_CLAIM_SQL, hostedWithdrawStatements, resolveDeliveryOwners } from './mailbox.js';
 import { loadSourceMessage } from './message.js';
 import { loadNotifyOwners } from './notify-prefs.js';
 import {
@@ -58,6 +58,7 @@ import {
 } from './rate-counter.js';
 import { settleUrlFetch, urlFetchStatement } from './url-fetch-budget.js';
 import { getSettings } from './setting.js';
+import { cleanupJobStatement } from './storage-cleanup.js';
 import { attachmentKey, getExt, sha256Hex16 } from './storage.js';
 import { assertSendBodySize, bodyBytes, storeMailBody } from './mail-body.js';
 import { forwardReceivedMail, type ForwardAttachment } from './forwarding.js';
@@ -976,7 +977,7 @@ export async function sendMail(
           if (recipient.rejected) throw new Error(recipient.rejected);
           ownerIds = recipient.ownerIds;
           body = await storeMailBody(env, text, html, undefined, view);
-          const insertMessage = db.insert(messages).values({
+          const statements = [d1Statement(env, db.insert(messages).values({
             direction: 'inbound', address: target, domain: getEmailDomain(target),
             fromAddress: from.address, fromName: from.displayName,
             recipients: { to: recipients.to, cc: recipients.cc, bcc: [] }, replyTo: replyToAddresses,
@@ -984,19 +985,35 @@ export async function sendMail(
             subject: req.subject, preview, ...body, verificationCode: code, verificationLink,
             messageId: outgoingMessageId, ...thread, status: 'received',
             sendChannel: 'internal', isRead: false, size, createdAt: new Date(),
-          }).returning({ id: messages.id });
+          }).returning({ id: messages.id }))];
           if (outboundAtts.length) {
             // D1 batch 是事务：附件引用失败时收件副本也回滚，不能把缺附件的邮件报成已送达。
             // 附件行引用同一批对象（不复制、不读内容），内联图的 content_id/disposition 一并保留
-            const [inserted] = await db.batch([insertMessage,
-              db.insert(attachmentsTable).values(outboundAtts.map(att => ({
-                messageId: sql`(select id from messages where address = ${target} and message_id = ${outgoingMessageId} and direction = 'inbound' order by id desc limit 1)`,
-                r2Key: att.r2Key, filename: att.filename, mimeType: att.mimeType,
-                size: att.size, contentId: att.contentId, disposition: att.disposition,
-              }))),
-            ]);
-            incoming = inserted[0];
-          } else incoming = await insertMessage.get();
+            statements.push(d1Statement(env, db.insert(attachmentsTable).values(outboundAtts.map(att => ({
+              messageId: sql`(select id from messages where address = ${target} and message_id = ${outgoingMessageId} and direction = 'inbound' order by id desc limit 1)`,
+              r2Key: att.r2Key, filename: att.filename, mimeType: att.mimeType,
+              size: att.size, contentId: att.contentId, disposition: att.disposition,
+            })))));
+          }
+          // 托管域名：与 SMTP 收件同样在落库同一事务里复核读到的那条域名记录仍在、未进入删除，
+          // 撤回时连同附件行一起删掉，本份正文登记清理，按该收件人失败处理
+          let withdrawnAt = -1;
+          if (recipient.hostedId !== null) {
+            // 按本次随机的 Message-ID 定位刚插入的副本；一元 + 压掉地址索引，不读这个地址的全部邮件
+            const withdraw = hostedWithdrawStatements(env, {
+              where: `messages.message_id = ? AND +messages.address = ? AND messages.direction = 'inbound'`,
+              params: [outgoingMessageId, target],
+            }, recipient.hostedId, getEmailDomain(target), outboundAtts.length > 0);
+            withdrawnAt = statements.length + withdraw.length - 1;
+            statements.push(...withdraw, cleanupJobStatement(env, [body.bodyR2Key]));
+          }
+          const results = await env.db.batch<{ id: number }>(statements);
+          if (results[withdrawnAt]?.results.length) {
+            record({ address: target, status: 'failed', error: '收件域名已停用' });
+            continue;
+          }
+          const row = results[0]?.results[0];
+          incoming = row && { id: Number(row.id) };
           if (!incoming) throw new Error('站内收件落库未返回 id');
         } catch (error) {
           if (!incoming && body?.bodyR2Key) await queueObjectCleanup(env, [body.bodyR2Key]);

@@ -6,8 +6,10 @@ import { attachments, hostedDomains, mailboxes, messages, storageCleanupJobs, us
 import { BODY_OFFLOAD_PROGRESS_KEY, offloadMailBodies } from '../src/services/body-offload.js';
 import { handleInbound } from '../src/services/inbound.js';
 import { readMailBody } from '../src/services/mail-body.js';
+import { sendMail } from '../src/services/outbound.js';
 import { processStorageCleanup } from '../src/services/storage-cleanup.js';
 import type { Env } from '../src/types.js';
+import { collectBackground } from './support/background.js';
 
 vi.mock('cloudflare:email', () => ({
   EmailMessage: class {
@@ -16,6 +18,7 @@ vi.mock('cloudflare:email', () => ({
 }));
 
 afterEach(() => { vi.restoreAllMocks(); });
+const background = collectBackground();
 
 const db = createDb(env);
 const HOUR = 60 * 60_000;
@@ -301,14 +304,16 @@ describe('托管域名删除与收件落库的竞态', () => {
     return { domain, id: row!.id, userId: user!.id };
   }
 
-  for (const [label, change] of [
+  const races = [
     ['进入删除中', (id: number) => env.db.prepare(`UPDATE hosted_domains SET status = 'deleting' WHERE id = ?`).bind(id).run()],
     ['删除后又重新添加（记录 id 变了）', async (id: number) => {
       const old = (await db.select().from(hostedDomains).where(eq(hostedDomains.id, id)).get())!;
       await db.delete(hostedDomains).where(eq(hostedDomains.id, id));
       await db.insert(hostedDomains).values({ domain: old.domain, userId: old.userId, status: 'active' });
     }],
-  ] as const) {
+  ] as const;
+
+  for (const [label, change] of races) {
     it(`写 R2 期间域名${label}：拒收、不落库，本次写入的原文与正文登记清理`, async () => {
       const site = await hosted('race');
       const address = `anyone@${site.domain}`;
@@ -331,6 +336,59 @@ describe('托管域名删除与收件落库的竞态', () => {
       for (const key of written) expect(await env.r2.head(key)).toBeNull();
     });
   }
+
+  /** 站内投递一封带 HTML 正文（正文写 R2）的信；发件人用管理员身份，不受外发配额影响 */
+  async function sendInternal(target: Env, to: string, subject: string, withAttachment: boolean) {
+    const sender = await seedOwner('internal-sender');
+    return sendMail(target, background.ctx, { userId: sender.userId, role: 'admin' }, {
+      from: { localPart: sender.address.split('@')[0]!, domain: DOMAIN }, to: [to], cc: [], bcc: [], subject,
+      html: `<p>${subject}</p>`,
+    }, withAttachment ? [{ filename: 'a.txt', mimeType: 'text/plain', contentId: '', disposition: 'attachment',
+      bytes: new TextEncoder().encode(subject) }] : [], 'https://example.test');
+  }
+
+  for (const [label, change] of races) {
+    for (const withAttachment of [false, true]) {
+      it(`站内投递写副本正文期间域名${label}${withAttachment ? '（带附件）' : ''}：该收件人失败、不落库，副本正文登记清理`, async () => {
+        const site = await hosted('internal-race');
+        const target = `anyone@${site.domain}`;
+        const subject = `internal-race-${sequence}`;
+        let bodyPuts = 0;
+        const copyBody: string[] = [];
+        // 第一份正文属于发件行，第二份属于站内副本：写它时收件归属已经解析完
+        const racing = withR2({ put: async (key) => {
+          if (!key.startsWith('body/') || ++bodyPuts !== 2) return;
+          copyBody.push(key);
+          await change(site.id);
+        } });
+        const summary = await sendInternal(racing, target, subject, withAttachment);
+        expect(summary.status).toBe('failed');
+        expect(summary.recipientOutcomes).toEqual([expect.objectContaining({ address: target, status: 'failed', error: '收件域名已停用' })]);
+        const rows = await db.select().from(messages).where(eq(messages.subject, subject)).all();
+        expect(rows.map((row) => row.direction)).toEqual(['outbound']);
+        // 撤回的副本不留附件行：同一对象只剩发件行引用的那一行
+        const sent = await db.select().from(attachments).where(eq(attachments.messageId, rows[0]!.id)).all();
+        expect(sent).toHaveLength(withAttachment ? 1 : 0);
+        if (withAttachment) expect(await db.select().from(attachments).where(eq(attachments.r2Key, sent[0]!.r2Key)).all()).toHaveLength(1);
+        expect(copyBody).toHaveLength(1);
+        expect(await jobsFor(copyBody)).toEqual(copyBody);
+        await processStorageCleanup(env, 1000);
+        expect(await env.r2.head(copyBody[0]!)).toBeNull();
+      });
+    }
+  }
+
+  it('站内投递期间域名保持可用：副本连同附件行照常落库并认领给域名所有者，不登记清理', async () => {
+    const site = await hosted('internal-stable');
+    const target = `anyone@${site.domain}`;
+    const subject = `internal-stable-${sequence}`;
+    const summary = await sendInternal(env, target, subject, true);
+    expect(summary.status).toBe('delivered');
+    const copy = (await db.select().from(messages).where(eq(messages.subject, subject)).all()).find((row) => row.direction === 'inbound')!;
+    expect(copy).toMatchObject({ address: target, notifyOwnerIds: [site.userId] });
+    expect(await db.select().from(attachments).where(eq(attachments.messageId, copy.id)).all()).toHaveLength(1);
+    expect(await jobsFor([copy.bodyR2Key!])).toEqual([]);
+  });
 
   it('域名在整个收件期间保持可用：照常落库并认领给域名所有者，不登记清理', async () => {
     const site = await hosted('stable');
