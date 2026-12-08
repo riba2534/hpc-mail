@@ -162,7 +162,12 @@ export const sessions = sqliteTable(
     revokedAt: integer('revoked_at', { mode: 'timestamp_ms' }),
     createdAt: createdAtColumn(),
   },
-  (t) => [index('idx_sessions_user').on(t.userId), index('idx_sessions_expiry').on(t.expiresAt)],
+  (t) => [
+    index('idx_sessions_user').on(t.userId),
+    index('idx_sessions_expiry').on(t.expiresAt),
+    // 会话上限裁剪：只读这个用户未吊销的会话，按创建时间倒序取保留名单
+    index('idx_sessions_user_live').on(t.userId, t.createdAt, t.id).where(sql`${t.revokedAt} IS NULL`),
+  ],
 );
 
 /** 发信幂等记录：先原子占位，再执行真实副作用；完成结果可安全重放。 */
@@ -186,6 +191,8 @@ export const idempotencyRecords = sqliteTable(
   (t) => [
     primaryKey({ columns: [t.actorType, t.actorId, t.key] }),
     index('idx_idempotency_created').on(t.createdAt),
+    // 超时占位回收：pending 且未绑定发件行的，正常时为 0 行
+    index('idx_idempotency_pending_unbound').on(t.updatedAt).where(sql`${t.status} = 'pending' AND ${t.messageId} IS NULL`),
   ],
 );
 

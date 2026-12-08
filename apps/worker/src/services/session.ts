@@ -7,13 +7,16 @@ import { TOKEN_TTL_SECONDS } from '../lib/jwt.js';
 import type { Env } from '../types.js';
 
 /**
- * 新会话写入后、同一事务里吊销超出上限的最早会话（按 idx_sessions_user 只读这个用户的会话）。
+ * 新会话写入后、同一事务里吊销超出上限的最早会话。外层与保留名单都走 idx_sessions_user_live
+ * （未吊销会话的部分索引，按 user_id, created_at, id）：只读这个用户未吊销的会话，保留名单按索引倒序取前 N 个、不另排序；
+ * 条件里的 revoked_at IS NULL 是匹配部分索引所必需的。
  * 新会话本身不吊销；新会话没有写入（凭据复核失败）时整条不生效。?1 用户、?2 新会话、?3 当前时间、?4 上限
  */
-export const TRIM_SESSIONS_SQL = `UPDATE sessions SET revoked_at = ?3
+export const TRIM_SESSIONS_SQL = `UPDATE sessions INDEXED BY idx_sessions_user_live SET revoked_at = ?3
   WHERE user_id = ?1 AND id <> ?2 AND revoked_at IS NULL AND expires_at > ?3
     AND EXISTS (SELECT 1 FROM sessions AS fresh WHERE fresh.id = ?2)
-    AND id NOT IN (SELECT id FROM sessions AS kept WHERE kept.user_id = ?1 AND kept.revoked_at IS NULL AND kept.expires_at > ?3
+    AND id NOT IN (SELECT id FROM sessions AS kept INDEXED BY idx_sessions_user_live
+      WHERE kept.user_id = ?1 AND kept.revoked_at IS NULL AND kept.expires_at > ?3
       ORDER BY kept.created_at DESC, kept.id DESC LIMIT ?4)`;
 
 /**

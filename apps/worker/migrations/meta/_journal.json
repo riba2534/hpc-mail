@@ -253,6 +253,13 @@
       "when": 1795420800007,
       "tag": "0036_draft_schedule_attempt_base",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1795420800008,
+      "tag": "0037_pending_idempotency_live_sessions_indexes",
+      "breakpoints": true
     }
   ]
 }
