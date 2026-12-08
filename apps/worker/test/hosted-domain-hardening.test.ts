@@ -1052,3 +1052,60 @@ describe('审计修复：规模上限', () => {
       .toEqual(unlimited);
   });
 });
+
+describe('可见性自检与 NS 复查如实暴露 Cloudflare 限流', () => {
+  const ago = (ms: number) => new Date(Date.now() - ms);
+  const creds = (probe?: string): CloudflareCredentials => ({
+    token: 'test-token', accountId: ACCOUNT, workerName: WORKER, probeZone: probe ? { id: probe } : null,
+  });
+
+  it('可见性自检被限流：getZone / deleteZone 抛出 429（不是结果不确定的 status 0），巡检据此中止本轮', async () => {
+    const cf = fakeCloudflare();
+    const probe = cf.ready('probe-429.example');
+    let lists = 0;
+    // 按名称查找放行，之后的可见性自检（读参照 zone 或列账户）限流
+    cf.state.throttle = (method, path) => method === 'GET' && (path === `/zones/${probe.id}` || (path === '/zones' && ++lists > 1));
+    for (const probeId of [probe.id, undefined]) {
+      lists = 0;
+      const error = await getZone(creds(probeId), 'hz-gone', 'gone.example').catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(CloudflareApiError);
+      expect((error as CloudflareApiError).status).toBe(429);
+      lists = 0;
+      await expect(deleteZone(creds(probeId), 'hz-gone', 'gone.example')).rejects.toMatchObject({ status: 429 });
+    }
+
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const checkedAt = ago(25 * 60 * MINUTE);
+    const row = await seed(cf, owner.id, f.domain('gone'), { checkedAt }, { absent: true });
+    lists = 0;
+    cf.state.throttle = (method, path) => method === 'GET' && path === '/zones' && ++lists > 1;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await syncDueHostedDomains(runtime, 50);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('限流'));
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await rowOf(row.id)).toMatchObject({ status: 'active', lastError: '', checkedAt, syncLeaseUntil: null });
+  });
+
+  it('立即检测与重新接入时 NS 复查被限流：返回 429，不写回核对结果并释放租约', async () => {
+    const cf = fakeCloudflare();
+    const f = await fixture();
+    const owner = await f.actor('owner');
+    const checkedAt = ago(10 * MINUTE);
+    // 刚进入等待：不在 pendingDays 到期撤回的范围内
+    const pending = await seed(cf, owner.id, f.domain('ac'), {
+      status: 'pending', zoneStatus: 'pending', activatedAt: null, checkedAt, createdAt: ago(MINUTE), pendingSince: ago(MINUTE),
+    }, { status: 'pending' });
+    const moved = await seed(cf, owner.id, f.domain('acmv'), { status: 'moved', zoneStatus: 'moved', checkedAt }, { status: 'moved' });
+    cf.state.throttle = (method, path) => method === 'PUT' && path.endsWith('/activation_check');
+    const busy = { code: 'rate_limited', message: 'Cloudflare 接口繁忙，请稍后再试' };
+    expect(await errorOf(await call('POST', `/hosted-domains/${pending.id}/check`, owner.jwt), 429)).toMatchObject(busy);
+    expect(await errorOf(await call('POST', `/hosted-domains/${moved.id}/reconnect`, owner.jwt), 429)).toMatchObject(busy);
+    expect(cf.calls.filter((entry) => entry.endsWith('/activation_check'))).toHaveLength(2);
+    expect(await rowOf(pending.id)).toMatchObject({ status: 'pending', lastError: '', checkedAt, syncLeaseUntil: null });
+    expect(await rowOf(moved.id)).toMatchObject({ status: 'moved', checkedAt, syncLeaseUntil: null });
+  });
+});

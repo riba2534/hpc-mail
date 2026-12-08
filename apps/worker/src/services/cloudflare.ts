@@ -160,9 +160,13 @@ export function isTransientCloudflareError(error: unknown): boolean {
 /** 自检没通过时抛出：status 0 让调用方按结果不确定处理（保留原状态、只记 lastError） */
 const unconfirmed = (detail: string) => new CloudflareApiError(0, [], `无法确认 zone 已不存在：${detail}`);
 
+/** Cloudflare 接口限流：请求没有被处理 */
+const isThrottled = (error: unknown): error is CloudflareApiError => error instanceof CloudflareApiError && error.status === 429;
+
 /**
  * 按名称列不到之后、下「zone 不存在」结论之前，确认 Token 仍看得到账户里的 zone：优先读参照 zone（不能是被判定的这个），
  * 没有参照时要求账户 zone 总数至少为 1。可见范围变窄时两者都会失败，避免把全部托管域名判为失踪或把删除当作成功。
+ * 自检请求被限流时原样抛出 429（调用方据此中止本轮或返回繁忙），其余失败包成结果不确定
  */
 export async function assertZonesVisible(creds: CloudflareCredentials, zoneId: string): Promise<void> {
   const probe = creds.probeZone && creds.probeZone.id !== zoneId ? creds.probeZone : null;
@@ -176,6 +180,7 @@ export async function assertZonesVisible(creds: CloudflareCredentials, zoneId: s
       visible = ((await cfFetch<unknown[]>(creds, 'GET', `/zones?${query}`)).result_info?.total_count ?? 0) >= 1;
     }
   } catch (error) {
+    if (isThrottled(error)) throw error;
     throw unconfirmed(`可见性自检失败（${error instanceof Error ? error.message : String(error)}）`);
   }
   if (!visible) throw unconfirmed(probe ? '可见性自检读到的参照 zone 不符' : '可见性自检列不到账户里的任何 zone');
@@ -275,11 +280,15 @@ export async function deleteZone(creds: CloudflareCredentials, zoneId: string, n
   }
 }
 
-/** 请 Cloudflare 立即复查 NS（Free 计划每小时限一次），失败不影响后续状态核对 */
+/**
+ * 请 Cloudflare 立即复查 NS（Free 计划每小时限一次），失败不影响后续状态核对。
+ * 接口限流（429）原样抛出，调用方据此中止本轮或返回繁忙；1224 是这个 zone 复查过于频繁的冷却，不是接口限流，照常忽略
+ */
 export async function requestActivationCheck(creds: CloudflareCredentials, zoneId: string): Promise<void> {
   try {
     await cf(creds, 'PUT', `/zones/${zoneId}/activation_check`);
   } catch (error) {
+    if (isThrottled(error) && !error.has(1224)) throw error;
     console.warn('activation_check 未执行:', error instanceof Error ? error.message : error);
   }
 }
