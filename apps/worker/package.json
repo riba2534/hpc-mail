@@ -20,7 +20,7 @@
     "hono": "^4.13.19",
     "mimetext": "^3.0.28",
     "parse5": "8.1.1",
-    "postal-mime": "^4.2.1"
+    "postal-mime": "^4.3.0"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.8.5",
