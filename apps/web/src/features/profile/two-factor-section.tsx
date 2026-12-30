@@ -275,6 +275,7 @@ export function TwoFactorSection({ id }: { id?: string }) {
         <DialogContent className="max-w-sm">
           <DialogHeader title="启用两步验证" description="请输入当前密码确认。启用后其他设备上的登录会退出。" />
           <form
+            className="flex min-h-0 flex-col"
             onSubmit={(event) => {
               event.preventDefault();
               if (setupPassword) startSetup.mutate();

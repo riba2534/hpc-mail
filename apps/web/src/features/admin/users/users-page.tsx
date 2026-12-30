@@ -127,7 +127,7 @@ function CreateUserDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-md">
         <DialogHeader title="创建用户" description="为用户创建平台账户，并安全交付临时密码。" />
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-col">
           <DialogBody className="flex flex-col gap-4">
             <FormField label="用户名" required>
               {(field) => (

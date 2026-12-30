@@ -134,7 +134,7 @@ function CreateInviteDialog({ open, onOpenChange }: { open: boolean; onOpenChang
     >
       <DialogContent className="max-w-md">
         <DialogHeader title="生成邀请码" />
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-col">
           <DialogBody className="flex flex-col gap-4">
             <div className="grid grid-cols-2 gap-4">
               <FormField label="生成数量">

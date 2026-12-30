@@ -301,7 +301,7 @@ export function CreateApiKeyDialog({ open, onOpenChange }: { open: boolean; onOp
           ) : (
             <>
               <DialogHeader title="创建 API 密钥" />
-              <form onSubmit={handleSubmit}>
+              <form onSubmit={handleSubmit} className="flex min-h-0 flex-col">
                 <DialogBody className="flex flex-col gap-4">
                   <FormField label="名称" required>
                     {(field) => (
