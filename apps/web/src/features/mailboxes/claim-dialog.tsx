@@ -500,7 +500,7 @@ export function ClaimDialog({ open, onOpenChange, domains, initialDomain }: Clai
             )}
           </>
         ) : (
-          <form onSubmit={(event) => void handleSubmit(event)}>
+          <form onSubmit={(event) => void handleSubmit(event)} className="flex min-h-0 flex-col">
             <DialogBody className="flex flex-col gap-4">
               <div className="flex flex-col gap-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">

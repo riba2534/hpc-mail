@@ -100,7 +100,7 @@ function CreateEndpointDialog({ open, onOpenChange }: { open: boolean; onOpenCha
         ) : (
           <>
             <DialogHeader title="新建 Webhook 端点" />
-            <form onSubmit={submit}>
+            <form onSubmit={submit} className="flex min-h-0 flex-col">
               <DialogBody className="flex flex-col gap-4">
                 <FormField label="接收地址" required description="公网 HTTPS 地址">
                   {(field) => <Input {...field} placeholder="https://example.com/hpc-mail" value={url} onChange={(e) => setUrl(e.target.value)} />}

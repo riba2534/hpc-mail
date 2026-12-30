@@ -57,7 +57,7 @@ export function AddHostedDomainDialog({ open, onOpenChange }: { open: boolean; o
     <Dialog open={open} onOpenChange={(next) => !create.isPending && onOpenChange(next)}>
       <DialogContent className="max-w-md">
         <DialogHeader title="添加域名" description="提交后系统为该域名分配两条名称服务器（NS），改好后自动开通收件和发信。" />
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-col">
           <DialogBody className="flex flex-col gap-4">
             <FormField label="域名" required error={error ?? undefined} description="填写在注册商购买的根域名，例如 example.com。">
               {(field) => (

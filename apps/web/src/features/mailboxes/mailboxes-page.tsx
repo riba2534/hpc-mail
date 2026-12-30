@@ -59,7 +59,7 @@ function EditMailboxDialog({ mailbox, onClose }: { mailbox: Mailbox | null; onCl
     <Dialog open={mailbox !== null} onOpenChange={(next) => !next && onClose()}>
       <DialogContent className="max-w-md">
         <DialogHeader title="编辑备注" description={mailbox?.address} />
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-col">
           <DialogBody>
             <FormField label="备注名">
               {(field) => (

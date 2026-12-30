@@ -430,6 +430,7 @@ export function ForwardingSection({ id }: { id?: string }) {
         <DialogContent className="max-w-sm">
           <DialogHeader title="确认当前密码" description="这次修改会开启转发、新增外部目标或扩大转发内容，请输入当前密码确认。" />
           <form
+            className="flex min-h-0 flex-col"
             onSubmit={(event) => {
               event.preventDefault();
               if (reauthPassword) void saveDraft(reauthPassword);
